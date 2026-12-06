@@ -71,7 +71,7 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 		$this->lock->lock();
 		try{
 			$changed	= FALSE;
-			$contexts	= $this->decodeValue( $this->file->readString() ?? '[]' );
+			$contexts	= $this->decodeValue( $this->file->readString() );
 			foreach( $contexts as $context => $entries ){
 				foreach( $entries as $key => $entry ){
 					if( $this->isExpiredEntry( $entry ) ){
@@ -99,7 +99,7 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	public function clear(): bool
 	{
 		$this->lock->lock();
-		$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
+		$entries	= $this->decodeValue( $this->file->readString() );
 		if( isset( $entries[$this->context] ) ){
 			foreach( array_keys( $entries[$this->context] ) as $key ){
 				unset( $entries[$this->context][$key] );
@@ -121,7 +121,7 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	public function delete( string $key ): bool
 	{
 		$this->checkKey( $key );
-		$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
+		$entries	= $this->decodeValue( $this->file->readString() );
 		if( !isset( $entries[$this->context][$key] ) )
 			return FALSE;
 		$this->lock->lock();
@@ -180,7 +180,7 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	public function get( string $key, mixed $default = NULL ): mixed
 	{
 		$this->checkKey( $key );
-		$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
+		$entries	= $this->decodeValue( $this->file->readString() );
 		if( !isset( $entries[$this->context][$key] ) )
 			return $default;
 		$entry	= $entries[$this->context][$key];
@@ -207,7 +207,7 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	public function has( string $key ): bool
 	{
 		$this->checkKey( $key );
-		$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
+		$entries	= $this->decodeValue( $this->file->readString() );
 		if( !isset( $entries[$this->context][$key] ) )
 			return FALSE;
 		$entry	= $entries[$this->context][$key];
@@ -226,7 +226,7 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function index(): array
 	{
-		$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
+		$entries	= $this->decodeValue( $this->file->readString() );
 		if( !isset( $entries[$this->context] ) )
 			return array();
 		if( 0 !== $this->expiration ){
@@ -270,7 +270,7 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	 *	@return		boolean		True on success and false on failure.
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value.
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
 		$this->lock->lock();
@@ -286,7 +286,7 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 				$ttl	= new DateInterval( 'PT'.$ttl.'S' );
 			$expiresAt	= (new DateTime)->add( $ttl )->format( 'U' );
 
-			$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
+			$entries	= $this->decodeValue( $this->file->readString() );
 			if( !isset( $entries[$this->context] ) )
 				$entries[$this->context]	= [];
 
@@ -332,7 +332,7 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
+	public function setMultiple( iterable $values, DateInterval|int|null $ttl = NULL ): bool
 	{
 		return parent::setMultiple( $values, $ttl );
 	}

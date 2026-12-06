@@ -184,7 +184,7 @@ class SerialFolder extends AbstractAdapter implements SimpleCacheInterface
 		if( isset( $this->data[$this->context.$key] ) )
 			return $this->data[$this->context.$key];
 		try{
-			$content	= FileEditor::load( $uri ) ?? '';
+			$content	= FileEditor::load( $uri );
 		}
 		catch( Throwable $t ){
 			throw new SimpleCacheException( 'Reading data failed: '.$t->getMessage(), 0, $t );
@@ -261,7 +261,7 @@ class SerialFolder extends AbstractAdapter implements SimpleCacheInterface
 	 *	@return		boolean		True on success and false on failure.
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value.
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
 		$this->data[$this->context.$key]	= $value;
@@ -281,7 +281,7 @@ class SerialFolder extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
+	public function setMultiple( iterable $values, DateInterval|int|null $ttl = NULL ): bool
 	{
 		return parent::setMultiple( $values, $ttl );
 	}

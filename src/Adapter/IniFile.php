@@ -245,7 +245,7 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
 		$data	= $this->read();
@@ -265,7 +265,7 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
+	public function setMultiple( iterable $values, DateInterval|int|null $ttl = NULL ): bool
 	{
 		return parent::setMultiple( $values, $ttl );
 	}
@@ -285,7 +285,7 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 			throw new SimpleCacheException( 'Reading data failed: '.$t->getMessage(), 0, $t );
 		}
 		$data	= [];
-		$list	= trim( $content ?? '' );
+		$list	= trim( $content );
 		if( '' !== $list ){
 			$lines	= preg_split( "/\r?\n/", $list );
 			if( FALSE !== $lines ){

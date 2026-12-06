@@ -16,14 +16,15 @@
     "jabber": "cwuerker@ceusmedia.de"
   },
   "require": {
-    "php": "^8.3",
-    "ceus-media/common": "~1.1.0 | 1.1.x-dev",
+    "php": "^8.5",
+    "ceus-media/common": "~1.2.0 | 1.2.x-dev",
     "psr/simple-cache": "^3.0",
     "psr/cache": "^3.0"
   },
   "require-dev": {
-    "ceus-media/doc-creator": "*",
-    "phpunit/phpunit": "^10.1",
+    "ceus-media/doc-creator": "1.1.x-dev",
+    "ceus-media/markdown": "0.3.x-dev",
+    "phpunit/phpunit": "^10.5.62",
     "phpstan/phpstan": "*",
     "phpstan/phpstan-strict-rules": "*",
     "php-parallel-lint/php-parallel-lint": "*"
@@ -49,9 +50,9 @@
     ],
     "dev:install-quiet": "composer install --quiet",
     "dev:update": "composer update",
-    "incomplete:dev:create-docs": [
+    "dev:doc": [
       "@dev:install-quiet",
-      "php vendor/ceus-media/doc-creator/doc-creator.php --config-file=util/doc.xml"
+      "php vendor/bin/doc.php --config-file=util/doc.xml"
     ],
     "dev:phpstan": [
       "@dev:install-quiet",
@@ -100,6 +101,7 @@
     "dev:phpstan": "Validate codebase with PHPStan",
     "dev:phpstan-clear": "Clear PHPStan cache",
     "dev:phpstan-save": "Store current results in ignore list",
+    "dev:doc": "Generate API documentation",
     "dev:phpunit-all": "Run unit and integration tests",
     "dev:phpunit-all-coverage": "Run unit and integration tests with code coverage",
     "dev:phpunit-integration": "Run integration tests",

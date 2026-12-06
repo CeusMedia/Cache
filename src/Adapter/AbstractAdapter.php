@@ -241,7 +241,7 @@ abstract class AbstractAdapter implements ArrayAccess, SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
+	public function setMultiple( iterable $values, DateInterval|int|null $ttl = NULL ): bool
 	{
 		foreach( $values as $key => $value )
 			$this->checkKey( (string) $key );

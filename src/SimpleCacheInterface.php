@@ -27,7 +27,7 @@ interface SimpleCacheInterface extends GenericSimpleCacheInterface
 	 *	@param		integer|NULL	$expiration		Data lifetime in seconds or expiration timestamp
 	 *	@return		void
 	 */
-	public function __construct( $resource, string $context = NULL, int $expiration = NULL );
+	public function __construct( $resource, ?string $context = NULL, ?int $expiration = NULL );
 
 	/**
 	 *	Returns current context within storage.

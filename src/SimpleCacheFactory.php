@@ -51,7 +51,7 @@ class SimpleCacheFactory
 	 *	@throws		ReflectionException
 	 *	@throws		InvalidCacheArgumentException
 	 */
-	public static function createStorage( string $type, $resource = NULL, string $context = NULL, int $expiration = 0, array $data = [] ): SimpleCacheInterface
+	public static function createStorage( string $type, $resource = NULL, ?string $context = NULL, int $expiration = 0, array $data = [] ): SimpleCacheInterface
 	{
 		$namespace	= '';
 		if( !str_starts_with( $type, "\\" ) ){

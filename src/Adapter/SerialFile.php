@@ -232,7 +232,7 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value
 	 *	@throws		SimpleCacheException					if reading or writing data failed
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
 		$data	= $this->read();
@@ -277,7 +277,7 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 		catch( Throwable $t ){
 			throw new SimpleCacheException( 'Reading data failed: '.$t->getMessage(), 0, $t );
 		}
-		return $this->decodeValue( $content ?? 'a:0:{}' );
+		return $this->decodeValue( $content );
 	}
 
 	/**

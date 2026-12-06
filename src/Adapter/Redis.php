@@ -321,7 +321,7 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheException				if writing data failed
 	 *	@see		... Expiration Times
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
 		$ttl	= $ttl ?? $this->expiration;

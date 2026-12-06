@@ -186,7 +186,7 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 		if( !$this->isValidFile( $uri ) )
 			return $default;
 		try{
-			$content	= FileEditor::load( $uri ) ?? '';
+			$content	= FileEditor::load( $uri );
 		}
 		catch( IoException $e ){
 			throw new SimpleCacheException( $e->getMessage(), 0, $e );
@@ -261,7 +261,7 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value.
 	 *	@throws		SimpleCacheException				if file is not writable
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
 		if( is_resource( $value ) )
@@ -311,7 +311,7 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
+	public function setMultiple( iterable $values, DateInterval|int|null $ttl = NULL ): bool
 	{
 		return parent::setMultiple( $values, $ttl );
 	}

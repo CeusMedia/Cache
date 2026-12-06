@@ -24,9 +24,9 @@ composer-update-dev:
 
 
 ##  DOC
-dev-doc: composer-install-dev
-	@test -f doc/API/search.html && rm -Rf doc/API || true
-	@php vendor/ceus-media/doc-creator/doc.php --config-file=doc.xml
+dev-doc:
+	@XDEBUG_MODE=off composer install --quiet
+	@php vendor/bin/doc.php --config-file=util/doc.xml
 
 
 ##  TEST

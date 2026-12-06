@@ -227,7 +227,8 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 				'context'	=> $this->context ?? '',
 				'hash'		=> $key,
 			] );
-			return (bool) $statement->fetch( PDO::FETCH_OBJ )->count;
+			$result	= $statement->fetch( PDO::FETCH_OBJ );
+			return FALSE !== $result && (bool) $result->count;
 		}
 		catch( PDOException ){
 			throw new SimpleCacheException( 'Table "'.$this->tableName.'" not found or invalid' );		//  inform about invalid table
@@ -295,7 +296,7 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value.
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
 		if( is_resource( $value ) )
@@ -356,7 +357,7 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException		if any of the $values are not a legal value.
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
+	public function setMultiple( iterable $values, DateInterval|int|null $ttl = NULL ): bool
 	{
 		foreach( $values as $key => $value )
 			$this->checkKey( $key );

@@ -11,11 +11,12 @@ declare(strict_types=1);
 namespace CeusMedia\Cache\Adapter;
 
 use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
-use CeusMedia\Cache\SimpleCacheException;
+use CeusMedia\Cache\SimpleCache\Exception as SimpleCacheException;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
-use CeusMedia\Common\Exception\Deprecation as DeprecationException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use CeusMedia\Common\FS\File\Editor as FileEditor;
+use CeusMedia\Cache\Util\AtomicFile;
+use CeusMedia\Cache\Util\FileLock;
 use DateInterval;
 use Throwable;
 
@@ -38,11 +39,15 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	/**	@var	FileEditor				$resource */
 	protected FileEditor $resource;
 
-	public function __construct( $resource, ?string $context = NULL, ?int $expiration = NULL )
+	/**	@var	FileLock				$lock */
+	protected FileLock $lock;
+
+	public function __construct( string $resource, ?string $context = NULL, ?int $expiration = NULL )
 	{
 		if( !file_exists( $resource ) )
 			file_put_contents( $resource, $this->encodeValue( [] ) );
 		$this->resource = new FileEditor( $resource );
+		$this->lock		= new FileLock( $resource.'.lock' );
 		if( $context !== NULL )
 			$this->setContext( $context );
 		if( $expiration !== NULL )
@@ -50,7 +55,8 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	}
 
 	/**
-	 *	Wipes clean the entire cache's keys.
+	 *	Wipes clean the cache's keys of current context, or of all contexts, if no context is set.
+	 *	Entries of nested contexts are not removed, if a context is set.
 	 *
 	 *	@access		public
 	 *	@return		bool		True on success and false on failure.
@@ -58,14 +64,12 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function clear(): bool
 	{
-		$data	= [];
-		if( NULL !== $this->context && '' !== $this->context ){
-			$data	= $this->read();
-			foreach( $this->index() as $key )
-				unset( $data[$this->context.$key] );
-		}
-		/** @noinspection PhpUnhandledExceptionInspection */
-		return $this->write( $data, FALSE );
+		return $this->modify( function( array &$data ): bool{
+			foreach( array_keys( $data ) as $fullKey )
+				if( $this->isKeyToClear( (string) $fullKey ) )
+					unset( $data[$fullKey] );
+			return TRUE;
+		}, FALSE );
 	}
 
 	/**
@@ -73,18 +77,18 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	 *
 	 *	@access		public
 	 *	@param		string		$key		The unique cache key of the item to delete.
-	 *	@return		boolean		True if the item was successfully removed. False if there was an error.
+	 *	@return		boolean		True if the item was successfully removed (or was not existing). False if there was an error.
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value
 	 *	@throws		SimpleCacheException					if reading or writing data failed
 	 */
 	public function delete( string $key ): bool
 	{
 		$this->checkKey( $key );
-		$data	= $this->read();
-		if( !array_key_exists( $this->context.$key, $data ) )
-			return FALSE;
-		unset( $data[$this->context.$key] );
-		return $this->write( $data );
+		$fullKey	= $this->getKeyPrefix().$key;
+		return $this->modify( static function( array &$data ) use ( $fullKey ): bool{
+			unset( $data[$fullKey] );
+			return TRUE;
+		} );
 	}
 
 	/**
@@ -98,13 +102,14 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function deleteMultiple( iterable $keys ): bool
 	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		$data	= $this->read();
-		foreach( $keys as $key )
-			if( array_key_exists( $this->context.$key, $data ) )
-				unset( $data[$this->context.$key] );
-		return $this->write( $data );
+		$keys	= $this->normalizeKeys( $keys );
+		$prefix	= $this->getKeyPrefix();
+		$this->modify( static function( array &$data ) use ( $keys, $prefix ): bool{
+			foreach( $keys as $key )
+				unset( $data[$prefix.$key] );
+			return TRUE;
+		} );
+		return TRUE;
 	}
 
 	/**
@@ -134,10 +139,8 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	public function get( string $key, mixed $default = NULL ): mixed
 	{
 		$this->checkKey( $key );
-		$data	= $this->read();
-		if( array_key_exists( $this->context.$key, $data ) )
-			return $data[$this->context.$key];
-		return $default;
+		[$isHit, $value]	= $this->unwrapValue( $this->read()[$this->getKeyPrefix().$key] ?? NULL );
+		return $isHit ? $value : $default;
 	}
 
 	/**
@@ -152,15 +155,13 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function getMultiple( iterable $keys, mixed $default = NULL ): array
 	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-
-		$list	= [];
+		$keys	= $this->normalizeKeys( $keys );
 		$data	= $this->read();
-		/** @var string $key */
-		foreach( $keys as $key )
-			if( array_key_exists( $this->context.$key, $data ) )
-				$list[$key]	= $data[$this->context.$key];
+		$list	= [];
+		foreach( $keys as $key ){
+			[$isHit, $value]	= $this->unwrapValue( $data[$this->getKeyPrefix().$key] ?? NULL );
+			$list[$key]	= $isHit ? $value : $default;
+		}
 		return $list;
 	}
 
@@ -181,7 +182,7 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	public function has( string $key ): bool
 	{
 		$this->checkKey( $key );
-		return array_key_exists( $this->context.$key, $this->read() );
+		return $this->unwrapValue( $this->read()[$this->getKeyPrefix().$key] ?? NULL )[0];
 	}
 
 	/**
@@ -192,31 +193,13 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function index(): array
 	{
-		$keys	= array_keys( $this->read() );
-		if( '' === ( $this->context ?? '' ) )
-			return $keys;
-		return array_values( array_map( function( string $key ): string{
-			return substr( $key, strlen( $this->context ?? '' ) );
-		}, array_filter( $keys, function( string $key ): bool{
-			return str_starts_with( $key, $this->context ?? '' );
-		} ) ) );
-	}
-
-	/**
-	 *	Deprecated alias of delete.
-	 *	@access		public
-	 *	@param		string		$key		Data pair key
-	 *	@return		boolean
-	 *	@deprecated	use delete instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection PhpUnusedParameterInspection
-	 */
-	public function remove( string $key ): bool
-	{
-		throw DeprecationException::create()
-			->setMessage( 'Deprecated' )
-			->setSuggestion( 'Use delete instead' );
-//		return $this->delete( $key );
+		$list	= [];
+		foreach( $this->read() as $fullKey => $envelope ){
+			$key	= $this->extractKeyOfContext( (string) $fullKey );
+			if( NULL !== $key && $this->unwrapValue( $envelope )[0] )
+				$list[]	= $key;
+		}
+		return $list;
 	}
 
 	/**
@@ -232,13 +215,9 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value
 	 *	@throws		SimpleCacheException					if reading or writing data failed
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
-		$this->checkKey( $key );
-		$data	= $this->read();
-		$data[$this->context.$key] = $value;
-		$this->write( $data );
-		return TRUE;
+		return $this->setMultiple( [$key => $value], $ttl );
 	}
 
 	/**
@@ -253,19 +232,27 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException		if any of the $values are not a legal value
 	 *	@throws		SimpleCacheException					if writing data failed
 	 */
-	public function setMultiple( iterable $values, mixed $ttl = NULL ): bool
+	public function setMultiple( iterable $values, DateInterval|int|null $ttl = NULL ): bool
 	{
-		foreach( $values as $key => $value )
-			$this->checkKey( (string) $key );
-		$data	= $this->read();
-		foreach( $values as $key => $value )
-			$data[$this->context.$key]	= $value;
-		return $this->write( $data );
+		$values		= $this->normalizeValues( $values );
+		$expiresAt	= $this->getExpiresAt( $ttl );
+		$prefix		= $this->getKeyPrefix();
+		return $this->modify( function( array &$data ) use ( $values, $expiresAt, $prefix ): bool{
+			foreach( $values as $key => $value ){
+				if( $this->isExpiredAt( $expiresAt ) )
+					unset( $data[$prefix.$key] );
+				else
+					$data[$prefix.$key]	= $this->wrapValue( $value, $expiresAt );
+			}
+			return TRUE;
+		} );
 	}
 
 	//  --  PROTECTED  --  //
 
 	/**
+	 *	Reads map of all entries from file.
+	 *	An empty or corrupt file is handled as empty cache, so it will be repaired on next write.
 	 *	@return		array
 	 *	@throws		SimpleCacheException	if reading data failed
 	 */
@@ -277,7 +264,8 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 		catch( Throwable $t ){
 			throw new SimpleCacheException( 'Reading data failed: '.$t->getMessage(), 0, $t );
 		}
-		return $this->decodeValue( $content ?? 'a:0:{}' );
+		$data	= $this->decodeValueOrNull( $content ?? '' );
+		return is_array( $data ) ? $data : [];
 	}
 
 	/**
@@ -288,15 +276,37 @@ class SerialFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	protected function write( array $data, bool $strict = TRUE ): bool
 	{
+		$data	= $this->removeExpired( $data );
 		try{
-			$content	= $this->encodeValue( $data );
-			$this->resource->writeString( $content );
+			AtomicFile::write( $this->resource->getFileName(), $this->encodeValue( $data ) );
 			return TRUE;
 		}
 		catch( Throwable $t ){
 			if( $strict )
 				throw new SimpleCacheException( 'Writing data failed: '.$t->getMessage(), 0, $t );
 			return FALSE;
+		}
+	}
+
+	/**
+	 *	Reads data, applies changes by callback and writes data, while file is locked.
+	 *	The callback receives the data map by reference and returns the result.
+	 *	@access		protected
+	 *	@param		callable(array): bool	$callback	Callback to change data map by reference
+	 *	@param		bool		$strict		Flag: throw exception if writing failed
+	 *	@return		bool		Result of callback, FALSE if writing failed
+	 *	@throws		SimpleCacheException	if reading or writing data failed
+	 */
+	protected function modify( callable $callback, bool $strict = TRUE ): bool
+	{
+		$this->lock->lock();
+		try{
+			$data	= $this->read();
+			$result	= $callback( $data );
+			return $this->write( $data, $strict ) && $result;
+		}
+		finally{
+			$this->lock->unlock();
 		}
 	}
 }

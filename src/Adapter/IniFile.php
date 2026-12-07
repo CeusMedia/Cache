@@ -12,12 +12,12 @@ namespace CeusMedia\Cache\Adapter;
 
 use CeusMedia\Cache\Encoder\JSON as JsonEncoder;
 use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
-use CeusMedia\Cache\SimpleCacheException;
+use CeusMedia\Cache\SimpleCache\Exception as SimpleCacheException;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
-use CeusMedia\Common\Exception\Deprecation as DeprecationException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use CeusMedia\Common\FS\File\Reader as FileReader;
-use CeusMedia\Common\FS\File\Writer as FileWriter;
+use CeusMedia\Cache\Util\AtomicFile;
+use CeusMedia\Cache\Util\FileLock;
 use DateInterval;
 use Throwable;
 
@@ -36,10 +36,16 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	];
 
 	/**	@var	string|NULL				$encoder */
-	protected ?string $encoder			= JsonEncoder::class;
+	protected ?string $encoder			= SerialEncoder::class;
+
+	/**	@var	string		Prefix of values stored base64 encoded, since they contain line breaks */
+	protected const PREFIX_BASE64	= 'base64:';
 
 	/**	@var	string		$resource */
 	protected string $resource;
+
+	/**	@var	FileLock	$lock */
+	protected FileLock $lock;
 
 	/**
 	 *	@param		string			$resource
@@ -50,6 +56,7 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	public function __construct( $resource, ?string $context = NULL, ?int $expiration = NULL )
 	{
 		$this->resource	= $resource;
+		$this->lock		= new FileLock( $resource.'.lock' );
 		if( NULL !== $context )
 			$this->setContext( $context );
 		if( NULL !== $expiration )
@@ -61,7 +68,8 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	}
 
 	/**
-	 *	Wipes clean the entire cache's keys.
+	 *	Wipes clean the cache's keys of current context, or of all contexts, if no context is set.
+	 *	Entries of nested contexts are not removed, if a context is set.
 	 *
 	 *	@access		public
 	 *	@return		bool		True on success and false on failure.
@@ -69,14 +77,12 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function clear(): bool
 	{
-		$data	= [];
-		if( NULL !== $this->context && '' !== $this->context ){
-			$data	= $this->read();
-			foreach( $this->index() as $key )
-				unset( $data[$this->context.$key] );
-		}
-		/** @noinspection PhpUnhandledExceptionInspection */
-		return $this->write( $data, FALSE );
+		return $this->modify( function( array &$data ): bool{
+			foreach( array_keys( $data ) as $fullKey )
+				if( $this->isKeyToClear( (string) $fullKey ) )
+					unset( $data[$fullKey] );
+			return TRUE;
+		}, FALSE );
 	}
 
 	/**
@@ -84,18 +90,18 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	 *
 	 *	@access		public
 	 *	@param		string		$key		The unique cache key of the item to delete.
-	 *	@return		boolean		True if the item was successfully removed. False if there was an error.
+	 *	@return		boolean		True if the item was successfully removed (or was not existing). False if there was an error.
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
 	public function delete( string $key ): bool
 	{
 		$this->checkKey( $key );
-		$data	= $this->read();
-		if( !array_key_exists( $this->context.$key, $data ) )
-			return FALSE;
-		unset( $data[$this->context.$key] );
-		return $this->write( $data );
+		$fullKey	= $this->getKeyPrefix().$key;
+		return $this->modify( static function( array &$data ) use ( $fullKey ): bool{
+			unset( $data[$fullKey] );
+			return TRUE;
+		} );
 	}
 
 	/**
@@ -109,29 +115,14 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function deleteMultiple( iterable $keys ): bool
 	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		$data	= $this->read();
-		foreach( $keys as $key )
-			if( array_key_exists( $this->context.$key, $data ) )
-				unset( $data[$this->context.$key] );
-		$this->write( $data );
+		$keys	= $this->normalizeKeys( $keys );
+		$prefix	= $this->getKeyPrefix();
+		$this->modify( static function( array &$data ) use ( $keys, $prefix ): bool{
+			foreach( $keys as $key )
+				unset( $data[$prefix.$key] );
+			return TRUE;
+		} );
 		return TRUE;
- 	}
-
-	/**
-	 *	Deprecated alias of clear.
-	 *	@access		public
-	 *	@return		static
-	 *	@deprecated	use clear instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection	PhpUnhandledExceptionInspection
-	 *	@noinspection	PhpDocMissingThrowsInspection
-	 */
-	public function flush(): static
-	{
-		$this->clear();
-		return $this;
 	}
 
 	/**
@@ -147,10 +138,8 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	public function get( string $key, mixed $default = NULL ): mixed
 	{
 		$this->checkKey( $key );
-		$data	= $this->read();
-		if( array_key_exists( $this->context.$key, $data ) )
-			return $data[$this->context.$key];
-		return $default;
+		[$isHit, $value]	= $this->unwrapValue( $this->read()[$this->getKeyPrefix().$key] ?? NULL );
+		return $isHit ? $value : $default;
 	}
 
 	/**
@@ -165,15 +154,13 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function getMultiple( iterable $keys, mixed $default = NULL ): array
 	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-
+		$keys	= $this->normalizeKeys( $keys );
 		$data	= $this->read();
 		$list	= [];
-		/** @var string $key */
-		foreach( $keys as $key )
-			if( array_key_exists( $this->context.$key, $data ) )
-				$list[$key]	= $data[$this->context.$key];
+		foreach( $keys as $key ){
+			[$isHit, $value]	= $this->unwrapValue( $data[$this->getKeyPrefix().$key] ?? NULL );
+			$list[$key]	= $isHit ? $value : $default;
+		}
 		return $list;
 	}
 
@@ -194,7 +181,7 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	public function has( string $key ): bool
 	{
 		$this->checkKey( $key );
-		return array_key_exists( $this->context.$key, $this->read() );
+		return $this->unwrapValue( $this->read()[$this->getKeyPrefix().$key] ?? NULL )[0];
 	}
 
 	/**
@@ -205,31 +192,13 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function index(): array
 	{
-		$keys	= array_keys( $this->read() );
-		if( '' === ( $this->context ?? '' ) )
-			return $keys;
-		return array_values( array_map( function( string $key ): string{
-			return substr( $key, strlen( $this->context ?? '' ) );
-		}, array_filter( $keys, function( string $key ): bool{
-			return str_starts_with( $key, $this->context ?? '' );
-		} ) ) );
-	}
-
-	/**
-	 *	Deprecated alias of delete.
-	 *	@access		public
-	 *	@param		string		$key		Data pair key
-	 *	@return		boolean
-	 *	@deprecated	use delete instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection PhpUnusedParameterInspection
-	 */
-	public function remove( string $key ): bool
-	{
-		throw DeprecationException::create()
-			->setMessage( 'Deprecated' )
-			->setSuggestion( 'Use delete instead' );
-//		return $this->delete( $key );
+		$list	= [];
+		foreach( $this->read() as $fullKey => $envelope ){
+			$key	= $this->extractKeyOfContext( (string) $fullKey );
+			if( NULL !== $key && $this->unwrapValue( $envelope )[0] )
+				$list[]	= $key;
+		}
+		return $list;
 	}
 
 	/**
@@ -245,12 +214,9 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
-		$this->checkKey( $key );
-		$data	= $this->read();
-		$data[$this->context.$key]	= $value;
-		return $this->write( $data );
+		return $this->setMultiple( [$key => $value], $ttl );
 	}
 
 	/**
@@ -265,9 +231,20 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
+	public function setMultiple( iterable $values, DateInterval|int|null $ttl = NULL ): bool
 	{
-		return parent::setMultiple( $values, $ttl );
+		$values		= $this->normalizeValues( $values );
+		$expiresAt	= $this->getExpiresAt( $ttl );
+		$prefix		= $this->getKeyPrefix();
+		return $this->modify( function( array &$data ) use ( $values, $expiresAt, $prefix ): bool{
+			foreach( $values as $key => $value ){
+				if( $this->isExpiredAt( $expiresAt ) )
+					unset( $data[$prefix.$key] );
+				else
+					$data[$prefix.$key]	= $this->wrapValue( $value, $expiresAt );
+			}
+			return TRUE;
+		} );
 	}
 
 	//  --  PROTECTED  --  //
@@ -291,8 +268,8 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 			if( FALSE !== $lines ){
 				foreach( $lines as $line ){
 					$parts	= preg_split( '/\s*=\s*/', $line, 2, PREG_SPLIT_NO_EMPTY );
-					if( FALSE !== $parts )
-						$data[trim( $parts[0] )]	= $this->decodeValue( trim( $parts[1] ) );
+					if( FALSE !== $parts && 2 === count( $parts ) )
+						$data[trim( $parts[0] )]	= $this->decodeValueOrNull( $this->unescapeLine( trim( $parts[1] ) ) );
 				}
 			}
 		}
@@ -308,12 +285,13 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	protected function write( array $data, bool $strict = TRUE ): bool
 	{
+		$data	= $this->removeExpired( $data );
 		$list	= [];
 		foreach( $data as $dataKey => $dataValue )
-			$list[]	= $dataKey.'='.$this->encodeValue( $dataValue );
+			$list[]	= $dataKey.'='.$this->escapeLine( $this->encodeValue( $dataValue ) );
 		$content	= join( "\n", $list );
 		try{
-			FileWriter::save( $this->resource, $content );
+			AtomicFile::write( $this->resource, $content );
 		}
 		catch( Throwable $t ){
 			if( $strict )
@@ -321,5 +299,69 @@ class IniFile extends AbstractAdapter implements SimpleCacheInterface
 			return FALSE;
 		}
 		return TRUE;
+	}
+
+	/**
+	 *	Encodes value using set encoder, but JSON without pretty print, to keep it on one line.
+	 *	@access		protected
+	 *	@param		mixed		$value		Decoded value
+	 *	@return		string		Encoded value
+	 */
+	protected function encodeValue( mixed $value ): string
+	{
+		if( JsonEncoder::class === $this->encoder )
+			return json_encode( $value, JSON_THROW_ON_ERROR );
+		return parent::encodeValue( $value );
+	}
+
+	/**
+	 *	Makes sure an encoded value fits into one line.
+	 *	Values containing line breaks (e.g. serialized strings) are base64 encoded with prefix.
+	 *	This prefix cannot collide with values encoded by JSON or Serial encoder.
+	 *	@access		protected
+	 *	@param		string		$value		Encoded value
+	 *	@return		string		Value safe to be stored in one line
+	 */
+	protected function escapeLine( string $value ): string
+	{
+		if( strpbrk( $value, "\r\n" ) === FALSE )
+			return $value;
+		return self::PREFIX_BASE64.base64_encode( $value );
+	}
+
+	/**
+	 *	Reverts escapeLine.
+	 *	@access		protected
+	 *	@param		string		$value		Value read from line
+	 *	@return		string		Encoded value
+	 */
+	protected function unescapeLine( string $value ): string
+	{
+		if( !str_starts_with( $value, self::PREFIX_BASE64 ) )
+			return $value;
+		$decoded	= base64_decode( substr( $value, strlen( self::PREFIX_BASE64 ) ), TRUE );
+		return FALSE !== $decoded ? $decoded : '';										//  corrupt line will be a cache miss
+	}
+
+	/**
+	 *	Reads data, applies changes by callback and writes data, while file is locked.
+	 *	The callback receives the data map by reference and returns the result.
+	 *	@access		protected
+	 *	@param		callable(array): bool	$callback	Callback to change data map by reference
+	 *	@param		bool		$strict		Flag: throw exception if writing failed
+	 *	@return		bool		Result of callback, FALSE if writing failed
+	 *	@throws		SimpleCacheException	if reading or writing data failed
+	 */
+	protected function modify( callable $callback, bool $strict = TRUE ): bool
+	{
+		$this->lock->lock();
+		try{
+			$data	= $this->read();
+			$result	= $callback( $data );
+			return $this->write( $data, $strict ) && $result;
+		}
+		finally{
+			$this->lock->unlock();
+		}
 	}
 }

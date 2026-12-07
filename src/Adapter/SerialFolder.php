@@ -14,15 +14,14 @@ use CeusMedia\Cache\Encoder\Igbinary as IgbinaryEncoder;
 use CeusMedia\Cache\Encoder\JSON as JsonEncoder;
 use CeusMedia\Cache\Encoder\Msgpack as MsgpackEncoder;
 use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
-use CeusMedia\Cache\SimpleCacheException;
+use CeusMedia\Cache\SimpleCache\Exception as SimpleCacheException;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
-use CeusMedia\Common\Exception\Deprecation as DeprecationException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use CeusMedia\Common\FS\File\Editor as FileEditor;
 use CeusMedia\Common\FS\Folder\Editor as FolderEditor;
+use CeusMedia\Cache\Util\AtomicFile;
 use DateInterval;
 use DirectoryIterator;
-use InvalidArgumentException;
 use Throwable;
 
 /**
@@ -33,9 +32,6 @@ use Throwable;
  */
 class SerialFolder extends AbstractAdapter implements SimpleCacheInterface
 {
-	/**	@var		array				$data			Memory Cache */
-	protected array $data				= [];
-
 	/**	@var	array					$enabledEncoders	List of allowed encoder classes */
 	protected array $enabledEncoders	= [
 		IgbinaryEncoder::class,
@@ -71,47 +67,42 @@ class SerialFolder extends AbstractAdapter implements SimpleCacheInterface
 	}
 
 	/**
-	 *	Removes all expired Cache Files.
+	 *	Removes all expired cache files (of all contexts).
 	 *	@access		public
-	 *	@param		int			$expires		Cache File Lifetime in Seconds
-	 *	@return		integer
+	 *	@param		int			$expires		Optional: also remove files older than this number of seconds
+	 *	@return		integer		Number of removed files
+	 *	@throws		SimpleCacheException	if a cache file is not readable
 	 *	@codeCoverageIgnore
 	 */
 	public function cleanUp( int $expires = 0 ): int
 	{
-		$expires	= 0 !== $expires ? $expires : $this->expiration;
-		if( 0 === $expires )
-			throw new InvalidArgumentException( 'No expire time given or set on construction.' );
-
 		$number	= 0;
-		$index	= new DirectoryIterator( $this->path );
-		foreach( $index as $entry )
-		{
-			if( $entry->isDot() || $entry->isDir() )
-				continue;
-			$pathName	= $entry->getPathname();
-			if( !str_ends_with( $pathName, ".serial" ) )
-				continue;
-			if( $this->isExpired( $pathName ) )
+		$edge	= time() - abs( $expires );
+		foreach( $this->getCacheFiles() as $pathName ){
+			clearstatcache( TRUE, $pathName );
+			if( 0 !== $expires && filemtime( $pathName ) <= $edge ){
 				$number	+= (int) @unlink( $pathName );
+				continue;
+			}
+			[$isHit]	= $this->readEntry( $pathName );
+			if( !$isHit && !file_exists( $pathName ) )
+				$number++;
 		}
 		return $number;
 	}
 
 	/**
-	 *	Wipes clean the entire cache's keys.
+	 *	Wipes clean the cache's keys of current context, or of all contexts, if no context is set.
+	 *	Entries of nested contexts are not removed, if a context is set.
 	 *
 	 *	@access		public
 	 *	@return		bool		True on success and false on failure.
 	 */
 	public function clear(): bool
 	{
-		$index	= new DirectoryIterator( $this->path );
-		foreach( $index as $entry )
-			if( !$entry->isDot() && !$entry->isDir() )
-				if( str_ends_with( $entry->getFilename(), ".serial" ) )
-					@unlink( $entry->getPathname() );
-		$this->data	= [];
+		foreach( $this->getCacheFiles() as $fullKey => $pathName )
+			if( $this->isKeyToClear( (string) $fullKey ) )
+				@unlink( $pathName );
 		return TRUE;
 	}
 
@@ -120,36 +111,14 @@ class SerialFolder extends AbstractAdapter implements SimpleCacheInterface
 	 *
 	 *	@access		public
 	 *	@param		string		$key		The unique cache key of the item to delete.
-	 *	@return		boolean		True if the item was successfully removed. False if there was an error.
+	 *	@return		boolean		True if the item was successfully removed (or was not existing). False if there was an error.
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value.
 	 */
 	public function delete( string $key ): bool
 	{
 		$this->checkKey( $key );
-		if( !$this->has( $key ) )
-			return FALSE;
 		$uri	= $this->getUriForKey( $key );
-		unset( $this->data[$this->context.$key] );
-		@unlink( $uri );
-		return TRUE;
-	}
-
-	/**
-	 *	Not implemented, yet.
-	 *	Originally: Deletes multiple cache items in a single operation.
-	 *
-	 *	@param		iterable	$keys		A list of string-based keys to be deleted.
-	 *	@return		boolean		True if the items were successfully removed. False if there was an error.
-	 *	@throws		SimpleCacheInvalidArgumentException		if $keys is neither an array nor a Traversable,
-	 *														or if any of the $keys are not a legal value.
-	 */
-	public function deleteMultiple( iterable $keys ): bool
-	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		foreach( $keys as $key )
-			$this->delete( $key );
-		return TRUE;
+		return !file_exists( $uri ) || @unlink( $uri );
 	}
 
 	/**
@@ -178,20 +147,8 @@ class SerialFolder extends AbstractAdapter implements SimpleCacheInterface
 	public function get( string $key, mixed $default = NULL ): mixed
 	{
 		$this->checkKey( $key );
-		$uri		= $this->getUriForKey( $key );
-		if( !$this->isValidFile( $uri ) )
-			return $default;
-		if( isset( $this->data[$this->context.$key] ) )
-			return $this->data[$this->context.$key];
-		try{
-			$content	= FileEditor::load( $uri ) ?? '';
-		}
-		catch( Throwable $t ){
-			throw new SimpleCacheException( 'Reading data failed: '.$t->getMessage(), 0, $t );
-		}
-		$value		= '' !== $content ? $this->decodeValue( $content ) : NULL;
-		$this->data[$this->context.$key]	= $value;
-		return $value;
+		[$isHit, $value]	= $this->readEntry( $this->getUriForKey( $key ) );
+		return $isHit ? $value : $default;
 	}
 
 	/**
@@ -210,8 +167,8 @@ class SerialFolder extends AbstractAdapter implements SimpleCacheInterface
 	public function has( string $key ): bool
 	{
 		$this->checkKey( $key );
-		$uri	= $this->getUriForKey( $key );
-		return $this->isValidFile( $uri );
+		[$isHit]	= $this->readEntry( $this->getUriForKey( $key ) );
+		return $isHit;
 	}
 
 	/**
@@ -221,32 +178,17 @@ class SerialFolder extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function index(): array
 	{
-		if( NULL !== $this->context ){
-			$list	= [];
-			$length	= strlen( $this->context );
-			foreach( $this->data as $key => $value )
-				if( str_starts_with( $key, $this->context ) )
-					$list[]	= substr( $key, $length );
-			return $list;
+		$list	= [];
+		foreach( $this->getCacheFiles() as $fullKey => $pathName ){
+			$key	= $this->extractKeyOfContext( (string) $fullKey );
+			if( NULL === $key )
+				continue;
+			[$isHit]	= $this->readEntry( $pathName );
+			if( $isHit )
+				$list[]	= $key;
 		}
-		return array_keys( $this->data );
-	}
-
-	/**
-	 *	Deprecated alias of delete.
-	 *	@access		public
-	 *	@param		string		$key		Data pair key
-	 *	@return		boolean
-	 *	@deprecated	use delete instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection PhpUnusedParameterInspection
-	 */
-	public function remove( string $key ): bool
-	{
-		throw DeprecationException::create()
-			->setMessage( 'Deprecated' )
-			->setSuggestion( 'Use delete instead' );
-//		return $this->delete( $key );
+		sort( $list );
+		return $list;
 	}
 
 	/**
@@ -261,69 +203,112 @@ class SerialFolder extends AbstractAdapter implements SimpleCacheInterface
 	 *	@return		boolean		True on success and false on failure.
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value.
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
-		$this->data[$this->context.$key]	= $value;
-		$uri	= $this->getUriForKey( $key );
-		return (bool) FileEditor::save( $uri, $this->encodeValue( $value ) );
-	}
-
-	/**
-	 *	Not implemented, yet.
-	 *	Originally: Persists a set of key => value pairs in the cache, with an optional TTL.
-	 *
-	 *	@param		iterable				$values		A list of key => value pairs for a multiple-set operation.
-	 *	@param		DateInterval|int|NULL	$ttl		Optional. The TTL value of this item. If no value is sent and
-	 *													the driver supports TTL then the library may set a default value
-	 *													for it or let the driver take care of that.
-	 *	@return		bool		True on success and false on failure.
-	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
-	 *	@throws		SimpleCacheException				if writing data failed
-	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
-	{
-		return parent::setMultiple( $values, $ttl );
+		$uri		= $this->getUriForKey( $key );
+		$expiresAt	= $this->getExpiresAt( $ttl );
+		if( $this->isExpiredAt( $expiresAt ) ){
+			@unlink( $uri );
+			return TRUE;
+		}
+		try{
+			AtomicFile::write( $uri, $this->encodeValue( $this->wrapValue( $value, $expiresAt ) ) );
+			return TRUE;
+		}
+		catch( Throwable $t ){
+			throw new SimpleCacheException( 'Writing data failed: '.$t->getMessage(), 0, $t );
+		}
 	}
 
 	//  --  PROTECTED  --  //
 
 	/**
+	 *	Returns map of full keys (including context) and paths of all cache files.
+	 *	Keys may be integers, since PHP converts numeric string keys.
+	 *	@access		protected
+	 *	@return		array<int|string,string>
+	 */
+	protected function getCacheFiles(): array
+	{
+		$list	= [];
+		foreach( new DirectoryIterator( $this->path ) as $entry ){
+			if( $entry->isDot() || $entry->isDir() || !str_ends_with( $entry->getFilename(), '.serial' ) )
+				continue;
+			$fullKey	= self::decodeFileName( substr( $entry->getFilename(), 0, -7 ) );
+			if( NULL !== $fullKey )
+				$list[$fullKey]	= $entry->getPathname();
+		}
+		return $list;
+	}
+
+	/**
+	 *	Reads and unwraps a cache file.
+	 *	Expired entries are removed, invalid files (e.g. of an older storage format) are kept, both are reported as miss.
+	 *	@access		protected
+	 *	@param		string		$uri		Path of cache file
+	 *	@return		array{0: bool, 1: mixed}	Pair of hit flag and value
+	 *	@throws		SimpleCacheException	if file is not readable
+	 */
+	protected function readEntry( string $uri ): array
+	{
+		if( !is_file( $uri ) )
+			return [FALSE, NULL];
+		try{
+			$content	= FileEditor::load( $uri ) ?? '';
+		}
+		catch( Throwable $t ){
+			throw new SimpleCacheException( 'Reading data failed: '.$t->getMessage(), 0, $t );
+		}
+		$envelope	= $this->decodeValueOrNull( $content );
+		$entry	= $this->unwrapValue( $envelope );
+		if( !$entry[0] && $this->isEnvelope( $envelope ) )
+			@unlink( $uri );
+		return $entry;
+	}
+
+	/**
 	 *	Returns URI of Cache File from its Key.
+	 *	The full key (with context) is encoded by URL safe base64, so file names contain no slashes.
 	 *	@access		protected
 	 *	@param		string		$key			Key of Cache File
 	 *	@return		string
+	 *	@throws		SimpleCacheInvalidArgumentException	if key (with context) is too long for a file name
 	 */
 	protected function getUriForKey( string $key ): string
 	{
-		return $this->path.base64_encode( $this->context.$key ).".serial";
+		$fileName	= self::encodeFileName( $this->getKeyPrefix().$key );
+		//  255 bytes per file name, minus extension and suffix of temporary files written by AtomicFile
+		if( strlen( $fileName ) > 255 - strlen( '.serial' ) - 17 )
+			throw new SimpleCacheInvalidArgumentException( 'Key is too long for this adapter: '.$key );
+		return $this->path.$fileName.'.serial';
 	}
 
 	/**
-	 *	Indicates whether a Cache File is expired.
+	 *	Encodes full key to file name by URL safe base64 without padding.
 	 *	@access		protected
-	 *	@param		string		$uri			URI of Cache File
-	 *	@return		boolean
+	 *	@static
+	 *	@param		string		$fullKey
+	 *	@return		string
 	 */
-	protected function isExpired( string $uri ): bool
+	protected static function encodeFileName( string $fullKey ): string
 	{
-		if( !file_exists( $uri ) )
-			return TRUE;
-		if( 0 === $this->expiration )
-			return FALSE;
-		$edge	= time() - $this->expiration;
-		clearstatcache();
-		return filemtime( $uri ) <= $edge;
+		return rtrim( strtr( base64_encode( $fullKey ), '+/', '-_' ), '=' );
 	}
 
 	/**
-	 *	Indicates whether a Cache File is existing and not expired.
+	 *	Decodes file name (without extension) to full key.
 	 *	@access		protected
-	 *	@param		string		$uri			URI of Cache File
-	 *	@return		boolean
+	 *	@static
+	 *	@param		string		$fileName
+	 *	@return		string|NULL		Full key or NULL, if file name is not a valid encoding
 	 */
-	protected function isValidFile( string $uri ): bool
+	protected static function decodeFileName( string $fileName ): ?string
 	{
-		return !$this->isExpired( $uri );
+		$decoded	= base64_decode( strtr( $fileName, '-_', '+/' ), TRUE );
+		if( FALSE === $decoded || self::encodeFileName( $decoded ) !== $fileName )
+			return NULL;
+		return $decoded;
 	}
+
 }

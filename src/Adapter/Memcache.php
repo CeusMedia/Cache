@@ -15,13 +15,11 @@ use CeusMedia\Cache\Encoder\Igbinary as IgbinaryEncoder;
 use CeusMedia\Cache\Encoder\JSON as JsonEncoder;
 use CeusMedia\Cache\Encoder\Msgpack as MsgpackEncoder;
 use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
-use CeusMedia\Cache\SimpleCacheException;
+use CeusMedia\Cache\SimpleCache\Exception as SimpleCacheException;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use CeusMedia\Common\ADT\URL;
-use CeusMedia\Common\Exception\Deprecation as DeprecationException;
 use DateInterval;
-use DateTime;
 use Memcache as MemcacheClient;
 
 /**
@@ -51,9 +49,14 @@ class Memcache extends AbstractAdapter implements SimpleCacheInterface
 	];
 
 	/**	@var	string|NULL				$encoder */
-	protected ?string $encoder			= JsonEncoder::class;
+	protected ?string $encoder			= SerialEncoder::class;
 
-	protected array $keys				= [];
+	/**	@var	int						Maximum length of keys in memcache, in bytes */
+	protected const MAX_KEY_LENGTH		= 250;
+
+	/**	@var	int						Maximum expiration in seconds, which is taken as relative by memcached (30 days) */
+	protected const MAX_RELATIVE_EXPIRATION	= 2592000;
+
 	/**
 	 *	Constructor.
 	 *	@access		public
@@ -86,11 +89,13 @@ class Memcache extends AbstractAdapter implements SimpleCacheInterface
 			$this->setContext( $context );
 		if( $expiration !== NULL )
 			$this->setExpiration( $expiration );
-		$this->keys[$this->context ?? '']	= $this->loadKeys();
 	}
 
 	/**
-	 *	Wipes clean the entire cache's keys.
+	 *	Wipes clean the cache's keys of current context, or of all contexts, if no context is set.
+	 *	Instead of flushing the whole server (and data of other applications), a namespace version
+	 *	is increased: the global one without context, the one of the context otherwise.
+	 *	Old entries become unreachable and will be evicted by memcache.
 	 *
 	 *	@access		public
 	 *	@return		bool		True on success and false on failure.
@@ -98,15 +103,10 @@ class Memcache extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function clear(): bool
 	{
-		if( NULL === $this->context || '' === $this->context )
-			$this->resource->flush();
-		else{
-			foreach( $this->keys[$this->context] as $key )
-//			foreach( $this->index() as $key )
-				/** @noinspection PhpUnhandledExceptionInspection */
-				$this->delete( $key );
-		}
-		return TRUE;
+		$namespaceKey	= $this->getNamespaceKey();
+		if( 0 < $this->resource->increment( $namespaceKey ) )					//  returns FALSE, if key is not existing
+			return TRUE;
+		return $this->resource->set( $namespaceKey, $this->createNamespaceVersion() );
 	}
 
 	/**
@@ -114,34 +114,14 @@ class Memcache extends AbstractAdapter implements SimpleCacheInterface
 	 *
 	 *	@access		public
 	 *	@param		string		$key		The unique cache key of the item to delete.
-	 *	@return		boolean		True if the item was successfully removed. False if there was an error.
+	 *	@return		boolean		True if the item was successfully removed (or was not existing). False if there was an error.
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value.
 	 *	@throws		SimpleCacheException				if deleting data failed
 	 */
 	public function delete( string $key ): bool
 	{
 		$this->checkKey( $key );
-		if( !$this->has( $key ) )
-			return FALSE;
-		$context	= $this->context ?? '';
-		$this->keys[$context]	= array_values( array_diff( $this->keys[$context], [$key] ) );
-		return $this->resource->delete( $context.$key );
-	}
-
-	/**
-	 *	Deletes multiple cache items in a single operation.
-	 *
-	 *	@param		iterable	$keys		A list of string-based keys to be deleted.
-	 *	@return		boolean		True if the items were successfully removed. False if there was an error.
-	 *	@throws		SimpleCacheInvalidArgumentException	if any of the $keys are not a legal value.
-	 *	@throws		SimpleCacheException				if deleting data failed
-	 */
-	public function deleteMultiple( iterable $keys ): bool
-	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		foreach( $keys as $key )
-			$this->delete( $key );
+		$this->resource->delete( $this->getStorageKey( $key ) );						//  FALSE, if key is not existing
 		return TRUE;
 	}
 
@@ -170,13 +150,11 @@ class Memcache extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function get( string $key, mixed $default = NULL ): mixed
 	{
-		if( !$this->has( $key ) )
+		$this->checkKey( $key );
+		$data	= $this->resource->get( $this->getStorageKey( $key ) );
+		if( !is_string( $data ) )
 			return $default;
-		/** @var string|FALSE $data */
-		$data	= $this->resource->get( $this->context.$key );
-		if( FALSE !== $data )
-			return $this->decodeValue( $data );
-		return $default;
+		return $this->decodeValue( $data );
 	}
 
 	/**
@@ -195,63 +173,64 @@ class Memcache extends AbstractAdapter implements SimpleCacheInterface
 	public function has( string $key ): bool
 	{
 		$this->checkKey( $key );
-		return in_array( $key, $this->keys[$this->context ?? ''], TRUE );
-//		return $this->get( $key ) !== NULL;
+		return is_string( $this->resource->get( $this->getStorageKey( $key ) ) );
 	}
 
+	/**
+	 *	Returns a list of keys of current context.
+	 *	Best effort only: Memcache has no reliable way to list keys, so this uses "stats cachedump",
+	 *	which may be limited or disabled by the server. Do not rely on it for application logic.
+	 *	@access		public
+	 *	@return		array<string>
+	 *	@throws		SimpleCacheException		if connecting to server failed
+	 */
 	public function index(): array
 	{
-		return array_values( $this->keys[$this->context ?? ''] );
+		$prefix	= $this->getNamespacePrefix();
+		$length	= strlen( $prefix );
+		$list	= [];
+		foreach( $this->loadKeys() as $fullKey ){
+			if( !str_starts_with( $fullKey, $prefix ) )
+				continue;
+			$key	= substr( $fullKey, $length );
+			if( 1 === preg_match( $this->regexKey, $key ) && is_string( $this->resource->get( $fullKey ) ) )
+				$list[]	= $key;
+		}
+		$list	= array_values( array_unique( $list ) );
+		sort( $list );
+		return $list;
 	}
 	/**
-	 *	Returns a list of all data pair keys.
-	 *	@access		public
-	 *	@return		array
-	 *	@throws		SimpleCacheException		if reading or writing data failed
+	 *	Returns list of all keys stored on server.
+	 *	Uses "lru_crawler metadump all" (memcached 1.4.31+), which lists all items.
+	 *	Falls back to "stats cachedump", which lists items of the cold LRU only (since memcached 1.5), so recently written items may be missing.
+	 *	@access		protected
+	 *	@return		array<string>
+	 *	@throws		SimpleCacheException		if connecting to server failed
 	 */
 	protected function loadKeys(): array
 	{
-		$list	= [];
-		$string	= $this->sendMemcacheCommand( "stats items", TRUE );
-		$slabs	= [];
-		foreach( explode( "\r\n", $string ) as $line ){
-			if( '' === trim( $line ) )
-				continue;
-			$match	= preg_match( "/^STAT items:(\d+):number (\d+)$/", trim( $line ), $matches );
-			if( FALSE === $match || !isset( $matches[1] ) )
-				continue;
-			if( !in_array( $matches[1], $slabs, TRUE ) ){
-				$slabs[]	= $matches[1];
-				$string		= $this->sendMemcacheCommand( "stats cachedump ".$matches[1]." 100" );
-				preg_match_all( "/ITEM (.*?) /", $string, $matches );
-				$list		= array_merge( $list, $matches[1] );
-			}
+		$dump	= $this->sendMemcacheCommand( 'lru_crawler metadump all' );
+		if( 1 === preg_match( '/^key=/', $dump ) || "END\r\n" === $dump ){
+			preg_match_all( '/^key=(\S+) /m', $dump, $items );
+			return array_map( 'rawurldecode', $items[1] );
 		}
-		if( NULL !== $this->context && '' !== $this->context )
-			foreach( $list as $nr => $item )
-				if( str_starts_with( $item, $this->context ) )
-					$list[$nr]	= substr( $item, strlen( $this->context ) );
-				else
-					unset( $list[$nr] );
 
-		return array_values( $list );
-	}
-
-	/**
-	 *	Deprecated alias of delete.
-	 *	@access		public
-	 *	@param		string		$key		Data pair key
-	 *	@return		boolean
-	 *	@deprecated	use delete instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection PhpUnusedParameterInspection
-	 */
-	public function remove( string $key ): bool
-	{
-		throw DeprecationException::create()
-			->setMessage( 'Deprecated' )
-			->setSuggestion( 'Use delete instead' );
-//		return $this->delete( $key );
+		//  fallback for old servers or if crawler is busy
+		$list	= [];
+		$slabs	= [];
+		$string	= $this->sendMemcacheCommand( 'stats items' );
+		foreach( explode( "\r\n", $string ) as $line ){
+			if( 1 !== preg_match( '/^STAT items:(\d+):number \d+$/', trim( $line ), $matches ) )
+				continue;
+			if( in_array( $matches[1], $slabs, TRUE ) )
+				continue;
+			$slabs[]	= $matches[1];
+			$dump		= $this->sendMemcacheCommand( 'stats cachedump '.$matches[1].' 0' );		//  0 = no limit
+			preg_match_all( '/^ITEM (\S+) /m', $dump, $items );
+			$list		= array_merge( $list, $items[1] );
+		}
+		return $list;
 	}
 
 	/**
@@ -267,17 +246,16 @@ class Memcache extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value.
 	 *	@see		https://www.php.net/manual/en/memcached.expiration.php Expiration Times
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
-		$ttl		= NULL !== $ttl ? $ttl : $this->expiration;
-		$interval	= is_int( $ttl ) ? new DateInterval( 'PT'.$ttl.'S' ) : $ttl;
-		$expiresAt	= (new DateTime)->add( $interval )->format( 'U' );
-
-		$context	= $this->context ?? '';
-		$this->keys[$context][]	= $key;
-		$this->keys[$context]	= array_unique( $this->keys[$context] );
-		return $this->resource->set( $context.$key, $this->encodeValue( $value ), 0, (int) $expiresAt );
+		$ttl		= $this->getTtlInSeconds( $ttl );
+		if( NULL !== $ttl && $ttl <= 0 ){													//  already expired
+			$this->delete( $key );
+			return TRUE;
+		}
+		$expiresAt	= $this->getMemcacheExpiration( $ttl ?? 0 );
+		return $this->resource->set( $this->getStorageKey( $key ), $this->encodeValue( $value ), 0, $expiresAt );
 	}
 
 	/**
@@ -290,28 +268,100 @@ class Memcache extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function setContext( ?string $context = NULL ): static
 	{
-		if( NULL !== $context && 0 !== strlen( trim( $context ) ) )
+		if( NULL !== $context && 1 === preg_match( '/[\s\x00-\x1F\x7F]/', $context ) )
+			throw new SimpleCacheInvalidArgumentException( 'Invalid context (memcache does not allow whitespace or control characters): '.$context );
+		if( NULL !== $context && 0 !== strlen( $context ) && !str_ends_with( $context, ':' ) )
 			$context	.= ':';
-		$this->context	= $context;
-		if( !array_key_exists( $context ?? '', $this->keys ) )
-			$this->keys[$context ?? '']		= $this->loadKeys();
+		$this->context	= '' !== $context ? $context : NULL;
 		return $this;
 	}
 
 	/**
-	 *	Persists a set of key => value pairs in the cache, with an optional TTL.
-	 *
-	 *	@param		iterable				$values		A list of key => value pairs for a multiple-set operation.
-	 *	@param		DateInterval|int|NULL	$ttl		Optional. The TTL value of this item. If no value is sent and
-	 *													the driver supports TTL then the library may set a default value
-	 *													for it or let the driver take care of that.
-	 *	@return		bool		True on success and false on failure.
-	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
-	 *	@throws		SimpleCacheException				if writing data failed
+	 *	Creates initial version of a context namespace.
+	 *	@access		protected
+	 *	@return		int
 	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
+	protected function createNamespaceVersion(): int
 	{
-		return parent::setMultiple( $values, $ttl );
+		//  start with a time based value, so an evicted version key will not bring back old entries
+		return (int) ( microtime( TRUE ) * 1000 ) % 1000000000;
+	}
+
+	/**
+	 *	Returns key storing the namespace version of current context.
+	 *	@access		protected
+	 *	@return		string
+	 */
+	protected function getNamespaceKey(): string
+	{
+		return '__namespace:'.$this->getKeyPrefix();										//  without context: global namespace
+	}
+
+	/**
+	 *	Returns key in memcache, built from namespace prefix and key.
+	 *	@access		protected
+	 *	@param		string		$key
+	 *	@return		string
+	 *	@throws		SimpleCacheInvalidArgumentException	if key is too long for memcache
+	 *	@throws		SimpleCacheException				if memcache is not available
+	 */
+	protected function getStorageKey( string $key ): string
+	{
+		$storageKey	= $this->getNamespacePrefix().$key;
+		if( strlen( $storageKey ) > self::MAX_KEY_LENGTH )
+			throw new SimpleCacheInvalidArgumentException( 'Key is too long for memcache (max '.self::MAX_KEY_LENGTH.' bytes including context and namespace): '.$key );
+		return $storageKey;
+	}
+
+	/**
+	 *	Returns prefix for keys in memcache, built from global namespace version, context and its namespace version.
+	 *	The versions are increased by clear(), so all entries of a context (or of all contexts) become unreachable at once.
+	 *	@access		protected
+	 *	@return		string
+	 *	@throws		SimpleCacheException	if memcache is not available
+	 */
+	protected function getNamespacePrefix(): string
+	{
+		$global	= 'g'.$this->getNamespaceVersion( '__namespace:' ).':';
+		if( '' === $this->getKeyPrefix() )
+			return $global;
+		return $global.$this->getKeyPrefix().'v'.$this->getNamespaceVersion( $this->getNamespaceKey() ).':';
+	}
+
+	/**
+	 *	Returns current version of a namespace, creates it if not existing.
+	 *	@access		protected
+	 *	@param		string		$namespaceKey
+	 *	@return		string
+	 *	@throws		SimpleCacheException	if memcache is not available
+	 */
+	protected function getNamespaceVersion( string $namespaceKey ): string
+	{
+		$version		= @$this->resource->get( $namespaceKey );						//  notice on connection failure, handled below
+		if( !is_numeric( $version ) ){
+			@$this->resource->add( $namespaceKey, $this->createNamespaceVersion() );
+			$version	= @$this->resource->get( $namespaceKey );
+			if( !is_numeric( $version ) )
+				throw new SimpleCacheException( 'Memcache is not available' );
+		}
+		return (string) $version;
+	}
+
+	/**
+	 *	Converts a TTL in seconds to the expiration value expected by Memcache.
+	 *	Memcache interprets 0 as "never expires", values up to 30 days as relative seconds
+	 *	and larger values as unix timestamp. Relative seconds are used where possible, since memcached
+	 *	uses its own clock with a resolution of one second: an absolute timestamp just a second ahead
+	 *	could be taken as expired immediately.
+	 *	@access		protected
+	 *	@param		int			$ttl		TTL in seconds, 0 for no expiration
+	 *	@return		int
+	 */
+	protected function getMemcacheExpiration( int $ttl ): int
+	{
+		if( $ttl <= 0 )
+			return 0;
+		return $ttl <= self::MAX_RELATIVE_EXPIRATION ? $ttl : time() + $ttl;
 	}
 
 	/**
@@ -319,21 +369,23 @@ class Memcache extends AbstractAdapter implements SimpleCacheInterface
 	 *	Taken directly from memcache PECL source
 	 *	@access		protected
 	 *	@param		string		$command			Memcache command to send directly
-	 *	@param		bool		$firstLineOnly		Whether to return only the first line of the response
 	 *	@return		string
 	 *	@see		http://pecl.php.net/package/memcache
 	 *	@throws		SimpleCacheException			if reading or writing data failed
 	 */
-	protected function sendMemcacheCommand( string $command, bool $firstLineOnly = FALSE ): string
+	protected function sendMemcacheCommand( string $command ): string
 	{
 		$socket = @fsockopen( $this->host, $this->port );
 		if( FALSE === $socket )
 			throw new SimpleCacheException( 'Can\'t connect to: '.$this->host.':'.$this->port );
 		fwrite( $socket, $command."\r\n" );
 		$buffer	= '';
-		while( ( !feof( $socket ) ) ){
-			$buffer .= fgets( $socket, 256 );
-			if( $firstLineOnly || 0 !== preg_match( '/(END|DELETED|NOT_FOUND|OK)\r\n/', $buffer ) )
+		while( !feof( $socket ) ){
+			$line	= fgets( $socket );
+			if( FALSE === $line )
+				break;
+			$buffer .= $line;
+			if( 1 === preg_match( '/^(END|DELETED|NOT_FOUND|OK|ERROR|CLIENT_ERROR.*|SERVER_ERROR.*)\r\n$/', $line ) )
 				break;
 		}
 		fclose( $socket );

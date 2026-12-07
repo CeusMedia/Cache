@@ -11,7 +11,7 @@ use CeusMedia\Cache\Encoder\Noop as NoopEncoder;
 use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
 use CeusMedia\Cache\Encoder\SupportException;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use CeusMedia\CacheTest\TestCase;
 
 class AdapterTestCase extends TestCase
@@ -26,14 +26,14 @@ class AdapterTestCase extends TestCase
 		self::assertTrue( $this->adapter->delete( 'key1' ) );
 		self::assertFalse( $this->adapter->has( 'key1' ) );
 		self::assertEquals( ['key2'], $this->adapter->index() );
-		self::assertFalse( $this->adapter->delete( 'key1' ) );
+		self::assertTrue( $this->adapter->delete( 'key1' ), 'Deleting a missing key is no error (PSR-16)' );
 
 		$data2	= ['key3' => 'value3', 'key4' => 'value4'];
 		$this->adapter->setContext( 'ctx1' );
 		$this->adapter->setMultiple( $data2 );
 		self::assertTrue( $this->adapter->delete( 'key4' ) );
 		self::assertEquals( ['key3'], $this->adapter->index() );
-		self::assertFalse( $this->adapter->delete( 'key4' ) );
+		self::assertTrue( $this->adapter->delete( 'key4' ), 'Deleting a missing key is no error (PSR-16)' );
 	}
 
 	/** @noinspection PhpUnhandledExceptionInspection */

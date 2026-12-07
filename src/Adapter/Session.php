@@ -13,12 +13,11 @@ namespace CeusMedia\Cache\Adapter;
 
 use CeusMedia\Cache\Encoder\JSON as JsonEncoder;
 use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
-use CeusMedia\Cache\SimpleCacheException;
+use CeusMedia\Cache\SimpleCache\Exception as SimpleCacheException;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
-use CeusMedia\Common\Exception\Deprecation as DeprecationException;
-use CeusMedia\Common\Net\HTTP\PartitionSession as HttpSession;
-use CeusMedia\Common\Net\HTTP\Session as HttpPartitionSession;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
+use CeusMedia\Common\Net\HTTP\PartitionSession as HttpPartitionSession;
+use CeusMedia\Common\Net\HTTP\Session as HttpSession;
 use DateInterval;
 
 /**
@@ -45,21 +44,21 @@ class Session extends AbstractAdapter implements SimpleCacheInterface
 	/**
 	 *	Constructor.
 	 *	@access		public
-	 *	@param		HttpSession|array|string	$resource		Session object or list of partition name (optional) and session name (default: sid) or string PARTITION[@SESSION]
+	 *	@param		HttpSession|HttpPartitionSession|array|string	$resource		Session object or list of partition name (optional) and session name (default: sid) or string PARTITION[@SESSION]
 	 *	@param		string|NULL					$context		Internal prefix for keys for separation
 	 *	@param		integer|NULL				$expiration		Data lifetime in seconds or expiration timestamp
 	 *	@return		void
 	 */
 	public function __construct( $resource, ?string $context = NULL, ?int $expiration = NULL )
 	{
-		if( $resource instanceof HttpSession )
+		if( $resource instanceof HttpSession || $resource instanceof HttpPartitionSession )
 			$this->resource	= $resource;
 		else{
 			if( is_string( $resource ) )
 				$resource		= explode( "@", $resource );
-			$partitionName	= $resource[0];
-			$sessionName	= $resource[1] ?? 'sid';
-			if( $partitionName )
+			$partitionName	= (string) ( $resource[0] ?? '' );
+			$sessionName	= (string) ( $resource[1] ?? 'sid' );
+			if( '' !== $partitionName )
 				$this->resource		= new HttpPartitionSession( $partitionName, $sessionName );
 			else
 				$this->resource		= new HttpSession( $sessionName );
@@ -71,7 +70,8 @@ class Session extends AbstractAdapter implements SimpleCacheInterface
 	}
 
 	/**
-	 *	Wipes clean the entire cache's keys.
+	 *	Wipes clean the cache's keys of current context (or of all contexts, if no context is set).
+	 *	Only entries written by this cache are removed, other data of the session is kept.
 	 *
 	 *	@access		public
 	 *	@return		bool		True on success and false on failure.
@@ -79,13 +79,12 @@ class Session extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function clear(): bool
 	{
-		if( NULL === $this->context || '' === $this->context ){
-			$this->resource->clear();
-			return TRUE;
+		foreach( $this->resource->getKeys() as $fullKey ){
+			$fullKey	= (string) $fullKey;
+			if( $this->isKeyToClear( $fullKey ) && $this->isCacheEntry( $fullKey ) )
+				$this->resource->remove( $fullKey );
 		}
-		/** @var array $map */
-		$map	= $this->resource->getAll( $this->context );
-		return $this->deleteMultiple( array_keys( $map ) );
+		return TRUE;
 	}
 
 	/**
@@ -93,15 +92,14 @@ class Session extends AbstractAdapter implements SimpleCacheInterface
 	 *
 	 *	@access		public
 	 *	@param		string		$key		The unique cache key of the item to delete.
-	 *	@return		boolean		True if the item was successfully removed. False if there was an error.
+	 *	@return		boolean		True if the item was successfully removed (or was not existing). False if there was an error.
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value.
 	 */
 	public function delete( string $key ): bool
 	{
 		$this->checkKey( $key );
-		if( !$this->resource->has( $this->context.$key ) )
-			return FALSE;
-		return $this->resource->remove( $this->context.$key );
+		$this->resource->remove( $this->getKeyPrefix().$key );
+		return TRUE;
 	}
 
 	/**
@@ -114,10 +112,8 @@ class Session extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function deleteMultiple( iterable $keys ): bool
 	{
-		foreach( $keys as $key )
-			$this->checkKey( (string) $key );
-		foreach( $keys as $key )
-			$this->delete( (string) $key );
+		foreach( $this->normalizeKeys( $keys ) as $key )
+			$this->delete( $key );
 		return TRUE;
 	}
 
@@ -147,9 +143,8 @@ class Session extends AbstractAdapter implements SimpleCacheInterface
 	public function get( string $key, mixed $default = NULL ): mixed
 	{
 		$this->checkKey( $key );
-		if( !$this->resource->has( $this->context.$key ) )
-			return $default;
-		return $this->decodeValue( $this->resource->get( $this->context.$key ) );
+		[$isHit, $value]	= $this->readEntry( $this->getKeyPrefix().$key );
+		return $isHit ? $value : $default;
 	}
 
 	/**
@@ -168,7 +163,7 @@ class Session extends AbstractAdapter implements SimpleCacheInterface
 	public function has( string $key ): bool
 	{
 		$this->checkKey( $key );
-		return $this->resource->has( $this->context.$key );
+		return $this->readEntry( $this->getKeyPrefix().$key )[0];
 	}
 
 	/**
@@ -178,29 +173,13 @@ class Session extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function index(): array
 	{
-		if( NULL === $this->context || '' === $this->context )
-			return $this->resource->getKeys();
-
-		/** @var array $map */
-		$map	= $this->resource->getAll( $this->context );
-		return array_keys( $map );
-	}
-
-	/**
-	 *	Deprecated alias of delete.
-	 *	@access		public
-	 *	@param		string		$key		Data pair key
-	 *	@return		boolean
-	 *	@deprecated	use delete instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection PhpUnusedParameterInspection
-	 */
-	public function remove( string $key ): bool
-	{
-		throw DeprecationException::create()
-			->setMessage( 'Deprecated' )
-			->setSuggestion( 'Use delete instead' );
-//		return $this->delete( $key );
+		$list	= [];
+		foreach( $this->resource->getKeys() as $fullKey ){
+			$key	= $this->extractKeyOfContext( (string) $fullKey );
+			if( NULL !== $key && $this->readEntry( (string) $fullKey )[0] )
+				$list[]	= $key;
+		}
+		return $list;
 	}
 
 	/**
@@ -215,27 +194,47 @@ class Session extends AbstractAdapter implements SimpleCacheInterface
 	 *	@return		boolean		True on success and false on failure.
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value.
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
-		$json	= $this->encodeValue( $value );
-		return $this->resource->set( $this->context.$key, $json );
+		$expiresAt	= $this->getExpiresAt( $ttl );
+		if( $this->isExpiredAt( $expiresAt ) ){
+			$this->resource->remove( $this->getKeyPrefix().$key );
+			return TRUE;
+		}
+		return $this->resource->set( $this->getKeyPrefix().$key, $this->encodeValue( $this->wrapValue( $value, $expiresAt ) ) );
+	}
+
+
+	//  --  PROTECTED  --  //
+
+	/**
+	 *	Indicates whether a session entry has been written by this cache (and is not other data of the session).
+	 *	@access		protected
+	 *	@param		string		$fullKey		Key including context
+	 *	@return		bool
+	 */
+	protected function isCacheEntry( string $fullKey ): bool
+	{
+		$content	= $this->resource->get( $fullKey );
+		return is_string( $content ) && $this->isEnvelope( $this->decodeValueOrNull( $content ) );
 	}
 
 	/**
-	 *	Not implemented, yet.
-	 *	Originally: Persists a set of key => value pairs in the cache, with an optional TTL.
-	 *
-	 *	@param		iterable				$values		A list of key => value pairs for a multiple-set operation.
-	 *	@param		DateInterval|int|NULL	$ttl		Optional. The TTL value of this item. If no value is sent and
-	 *													the driver supports TTL then the library may set a default value
-	 *													for it or let the driver take care of that.
-	 *	@return		bool		True on success and false on failure.
-	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
-	 *	@throws		SimpleCacheException				if writing data failed
+	 *	Reads and unwraps a session entry. Expired entries are removed.
+	 *	@access		protected
+	 *	@param		string		$fullKey		Key including context
+	 *	@return		array{0: bool, 1: mixed}	Pair of hit flag and value
 	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
+	protected function readEntry( string $fullKey ): array
 	{
-		return parent::setMultiple( $values, $ttl );
+		if( !$this->resource->has( $fullKey ) )
+			return [FALSE, NULL];
+		$content	= $this->resource->get( $fullKey );
+		$envelope	= is_string( $content ) ? $this->decodeValueOrNull( $content ) : NULL;
+		$entry		= $this->unwrapValue( $envelope );
+		if( !$entry[0] && $this->isEnvelope( $envelope ) )
+			$this->resource->remove( $fullKey );
+		return $entry;
 	}
 }

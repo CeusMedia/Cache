@@ -4,7 +4,7 @@
 namespace CeusMedia\CacheTest\Integration\Adapter;
 
 use CeusMedia\Cache\Adapter\SerialFolder as SerialFolderAdapter;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 
 class SerialFolderTest extends AdapterTestCase
 {

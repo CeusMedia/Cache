@@ -15,17 +15,17 @@ use CeusMedia\Cache\Encoder\Igbinary as IgbinaryEncoder;
 use CeusMedia\Cache\Encoder\JSON as JsonEncoder;
 use CeusMedia\Cache\Encoder\Msgpack as MsgpackEncoder;
 use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
-use CeusMedia\Cache\SimpleCacheException;
+use CeusMedia\Cache\SimpleCache\Exception as SimpleCacheException;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
-use CeusMedia\Common\Exception\Deprecation as DeprecationException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use CeusMedia\Common\Exception\IO as IoException;
 use CeusMedia\Common\FS\File\Editor as FileEditor;
 use CeusMedia\Common\FS\Folder\Editor as FolderEditor;
 use CeusMedia\Common\FS\Folder\RecursiveIterator as RecursiveFolderIterator;
+use CeusMedia\Cache\Util\AtomicFile;
 use DateInterval;
 use DirectoryIterator;
-use InvalidArgumentException;
+use RuntimeException;
 
 /**
  *	....
@@ -45,7 +45,7 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 	];
 
 	/**	@var	string|NULL				$encoder */
-	protected ?string $encoder			= JsonEncoder::class;
+	protected ?string $encoder			= SerialEncoder::class;
 
 	/**	@var		string				$path			Path to Cache Files */
 	protected string $path;
@@ -71,46 +71,53 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 	}
 
 	/**
-	 *	Removes all expired Cache Files.
+	 *	Removes all expired or invalid cache files of current context.
 	 *	@access		public
-	 *	@param		integer		$expires		Cache File Lifetime in Seconds
-	 *	@return		integer
+	 *	@param		integer		$expires		Optional: also remove files older than this number of seconds
+	 *	@return		integer		Number of removed files
+	 *	@throws		SimpleCacheException	if a cache file is not readable
 	 *	@codeCoverageIgnore
 	 */
 	public function cleanUp( int $expires = 0 ): int
 	{
-		$expires	= 0 !== $expires ? $expires : $this->expiration;
-		if( 0 === $expires )
-			throw new InvalidArgumentException( 'No expire time given or set on construction.' );
-
 		$number	= 0;
-		$index	= new DirectoryIterator( $this->path.$this->context );
+		$edge	= time() - abs( $expires );
+		$index	= new RecursiveFolderIterator( $this->getFolder(), TRUE, FALSE, FALSE );
 		foreach( $index as $entry ){
-			if( $entry->isDot() || $entry->isDir() )
-				continue;
 			$pathName	= $entry->getPathname();
-			if( !str_ends_with( $pathName, ".serial" ) )												//  @todo: why ?
-				continue;
-			if( $this->isExpired( $pathName ) )
+			clearstatcache( TRUE, $pathName );
+			if( 0 !== $expires && filemtime( $pathName ) <= $edge ){
 				$number	+= (int) @unlink( $pathName );
+				continue;
+			}
+			$fileExists	= file_exists( $pathName );
+			[$isHit]	= $this->readEntry( $pathName );
+			if( !$isHit && $fileExists && !file_exists( $pathName ) )
+				$number++;
 		}
 		return $number;
 	}
 
 	/**
-	 *	Wipes clean the entire cache's keys.
+	 *	Wipes clean the cache's keys of current context, or of all contexts, if no context is set.
+	 *	Entries of nested contexts are not removed, if a context is set.
 	 *
 	 *	@access		public
 	 *	@return		bool		True on success and false on failure.
 	 */
 	public function clear(): bool
 	{
-		$index	= new DirectoryIterator( $this->path.$this->context );
-		foreach( $index as $entry ){
-			if( $entry->isDot() )
+		$folder	= $this->getFolder();
+		if( !is_dir( $folder ) )
+			return TRUE;
+		$withSubFolders	= NULL === $this->context;									//  without context: also all context folders
+		foreach( new DirectoryIterator( $folder ) as $entry ){
+			if( $entry->isDot() || $this->isTemporaryFile( $entry->getFilename() ) )		//  keep files being written by others
 				continue;
-			if( $entry->isDir() )
-				$this->recursiveRemoveDirectory( $entry->getPathname() );
+			if( $entry->isDir() ){
+				if( $withSubFolders )
+					$this->recursiveRemoveDirectory( $entry->getPathname() );
+			}
 			else
 				@unlink( $entry->getPathname() );
 		}
@@ -122,38 +129,22 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 	 *
 	 *	@access		public
 	 *	@param		string		$key		The unique cache key of the item to delete.
-	 *	@return		boolean		True if the item was successfully removed. False if there was an error.
+	 *	@return		boolean		True if the item was successfully removed (or was not existing). False if there was an error.
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value
 	 *	@throws		SimpleCacheException					if file is not writable
 	 */
 	public function delete( string $key ): bool
 	{
 		$this->checkKey( $key );
-		if( !$this->has( $key ) )
-			return FALSE;
+		$uri	= $this->getFolder().$key;
+		if( !file_exists( $uri ) )
+			return TRUE;
 		try{
-			return FileEditor::delete( $this->path.$this->context.$key );
+			return FileEditor::delete( $uri );
 		}
 		catch( IoException $e ){
 			throw new SimpleCacheException( 'Deleting data failed', 0, $e );
 		}
-	}
-
-	/**
-	 *	Deletes multiple cache items in a single operation.
-	 *
-	 *	@param		iterable	$keys		A list of string-based keys to be deleted.
-	 *	@return		boolean		True if the items were successfully removed. False if there was an error.
-	 *	@throws		SimpleCacheInvalidArgumentException	if any of the $keys are not a legal value.
-	 *	@throws		SimpleCacheException					if file is not writable
-	 */
-	public function deleteMultiple( iterable $keys ): bool
-	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		foreach( $keys as $key )
-			$this->delete( $key );
-		return TRUE;
 	}
 
 	/**
@@ -182,16 +173,8 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 	public function get( string $key, mixed $default = NULL ): mixed
 	{
 		$this->checkKey( $key );
-		$uri		= $this->path.$this->context.$key;
-		if( !$this->isValidFile( $uri ) )
-			return $default;
-		try{
-			$content	= FileEditor::load( $uri ) ?? '';
-		}
-		catch( IoException $e ){
-			throw new SimpleCacheException( $e->getMessage(), 0, $e );
-		}
-		return $this->decodeValue( $content );
+		[$isHit, $value]	= $this->readEntry( $this->getFolder().$key );
+		return $isHit ? $value : $default;
 	}
 
 	/**
@@ -210,7 +193,8 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 	public function has( string $key ): bool
 	{
 		$this->checkKey( $key );
-		return $this->isValidFile( $this->path.$this->context.$key );
+		[$isHit]	= $this->readEntry( $this->getFolder().$key );
+		return $isHit;
 	}
 
 	/**
@@ -221,31 +205,18 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 	public function index(): array
 	{
 		$list	= [];
-		$index	= new RecursiveFolderIterator( $this->path.$this->context, TRUE, FALSE, FALSE );
-		$length	= strlen( $this->path.$this->context );
-		foreach( $index as $entry ){
-			$name	= str_replace( '\\', '/', $entry->getPathname() );
-			$list[]	= substr( $name, $length );
+		foreach( new DirectoryIterator( $this->getFolder() ) as $entry ){
+			if( $entry->isDot() || !$entry->isFile() )										//  skip context folders
+				continue;
+			$key	= $entry->getFilename();
+			if( 1 !== preg_match( $this->regexKey, $key ) )									//  skip temporary and foreign files
+				continue;
+			[$isHit]	= $this->readEntry( $entry->getPathname() );
+			if( $isHit )
+				$list[]	= $key;
 		}
 		sort( $list );
 		return $list;
-	}
-
-	/**
-	 *	Deprecated alias of delete.
-	 *	@access		public
-	 *	@param		string		$key		Data pair key
-	 *	@return		boolean
-	 *	@deprecated	use delete instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection PhpUnusedParameterInspection
-	 */
-	public function remove( string $key ): bool
-	{
-		throw DeprecationException::create()
-			->setMessage( 'Deprecated' )
-			->setSuggestion( 'Use delete instead' );
-#		return $this->delete( $key );
 	}
 
 	/**
@@ -261,18 +232,23 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value.
 	 *	@throws		SimpleCacheException				if file is not writable
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
 		if( is_resource( $value ) )
-			throw new SimpleCacheInvalidArgumentException( 'Value must not be an object or resource' );
-		$uri	= $this->path.$this->context.$key;
-		if( '.' !== dirname( $key ) )
-			$this->createFolder( dirname( $key ) );
-		try{
-			FileEditor::save( $uri, $this->encodeValue( $value ) );
+			throw new SimpleCacheInvalidArgumentException( 'Value must not be a resource' );
+		$uri		= $this->getFolder().$key;
+		$expiresAt	= $this->getExpiresAt( $ttl );
+		if( $this->isExpiredAt( $expiresAt ) ){
+			@unlink( $uri );
+			return TRUE;
 		}
-		catch( IoException $e ){
+		try{
+			if( !is_dir( $this->getFolder() ) )												//  may have been removed by clear() of another instance
+				@mkdir( $this->getFolder(), 0777, TRUE );
+			AtomicFile::write( $uri, $this->encodeValue( $this->wrapValue( $value, $expiresAt ) ) );
+		}
+		catch( RuntimeException $e ){
 			throw new SimpleCacheException( $e->getMessage(), 0, $e );
 		}
 		return TRUE;
@@ -284,6 +260,7 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 	 *	@access		public
 	 *	@param		string|NULL		$context		Context folder within storage
 	 *	@return		static
+	 *	@throws		SimpleCacheInvalidArgumentException	if context would lead outside of storage folder
 	 */
 	public function setContext( ?string $context = NULL ): static
 	{
@@ -291,76 +268,66 @@ class Folder extends AbstractAdapter implements SimpleCacheInterface
 			$this->context	= NULL;
 		}
 		else {
-			$context	= preg_replace( "@(.+)/$@", "\\1", $context )."/";
-			if( !file_exists( $this->path.$context ) )
-				FolderEditor::createFolder( $this->path.$context );
-			$this->context = $context;
+			if( !$this->isSafePath( $context ) )
+				throw new SimpleCacheInvalidArgumentException( 'Invalid context (path traversal): '.$context );
+			$this->context = preg_replace( "@(.+)/$@", "\\1", $context )."/";
+			if( !file_exists( $this->getFolder() ) )
+				FolderEditor::createFolder( $this->getFolder() );
 		}
 		return $this;
-	}
-
-	/**
-	 *	Not implemented, yet.
-	 *	Originally: Persists a set of key => value pairs in the cache, with an optional TTL.
-	 *
-	 *	@param		iterable				$values		A list of key => value pairs for a multiple-set operation.
-	 *	@param		DateInterval|int|NULL	$ttl		Optional. The TTL value of this item. If no value is sent and
-	 *													the driver supports TTL then the library may set a default value
-	 *													for it or let the driver take care of that.
-	 *	@return		bool		True on success and false on failure.
-	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
-	 *	@throws		SimpleCacheException				if writing data failed
-	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
-	{
-		return parent::setMultiple( $values, $ttl );
 	}
 
 	//  --  PROTECTED  --  //
 
 	/**
-	 *	...
+	 *	Returns path of folder of current context.
+	 *	Each segment of a context folder is prefixed by "@", which is not allowed in keys,
+	 *	so key files and context folders cannot collide.
 	 *	@access		protected
-	 *	@param		string		$folder			...
-	 *	@return		void
-	 *	@codeCoverageIgnore
+	 *	@return		string
 	 */
-	protected function createFolder( string $folder ): void
+	protected function getFolder(): string
 	{
-		if( file_exists( $this->path.$this->context.$folder ) )
-			return;
-		$parts	= explode( "/", $folder );
-		if( count( $parts ) > 1 )
-			$this->createFolder( implode( '/', array_slice( $parts, 0, -1 ) ) );
-		mkdir( $this->path.$this->context.$folder );
+		if( NULL === $this->context )
+			return $this->path;
+		$segments	= explode( '/', trim( $this->context, '/' ) );
+		return $this->path.join( '/', array_map( static fn( string $segment ): string => '@'.$segment, $segments ) ).'/';
 	}
 
 	/**
-	 *	Indicates whether a Cache File is existing and not expired.
+	 *	Indicates whether a file name belongs to a temporary file of AtomicFile, which is being written.
 	 *	@access		protected
-	 *	@param		string		$uri			URI of Cache File
-	 *	@return		boolean
+	 *	@param		string		$fileName
+	 *	@return		bool
 	 */
-	protected function isValidFile( string $uri ): bool
+	protected function isTemporaryFile( string $fileName ): bool
 	{
-		return !$this->isExpired( $uri );
+		return str_contains( $fileName, '~' ) && str_ends_with( $fileName, '.tmp' );
 	}
 
 	/**
-	 *	Indicates whether a Cache File is expired.
+	 *	Reads and unwraps a cache file.
+	 *	Expired entries are removed, invalid files (e.g. of an older storage format) are kept, both are reported as miss.
 	 *	@access		protected
-	 *	@param		string		$uri			URI of Cache File
-	 *	@return		boolean
+	 *	@param		string		$uri		Path of cache file
+	 *	@return		array{0: bool, 1: mixed}	Pair of hit flag and value
+	 *	@throws		SimpleCacheException	if file is not readable
 	 */
-	protected function isExpired( string $uri ): bool
+	protected function readEntry( string $uri ): array
 	{
-		if( !file_exists( $uri ) )
-			return TRUE;
-		if( 0 === $this->expiration )
-			return FALSE;
-		$edge	= time() - $this->expiration;
-		clearstatcache();
-		return filemtime( $uri ) <= $edge;
+		if( !is_file( $uri ) )
+			return [FALSE, NULL];
+		try{
+			$content	= FileEditor::load( $uri ) ?? '';
+		}
+		catch( IoException $e ){
+			throw new SimpleCacheException( $e->getMessage(), 0, $e );
+		}
+		$envelope	= $this->decodeValueOrNull( $content );
+		$entry	= $this->unwrapValue( $envelope );
+		if( !$entry[0] && $this->isEnvelope( $envelope ) )
+			@unlink( $uri );
+		return $entry;
 	}
 
 	/**

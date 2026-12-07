@@ -12,16 +12,15 @@ declare(strict_types=1);
 namespace CeusMedia\Cache\Adapter;
 
 use CeusMedia\Cache\Encoder\JSON as JsonEncoder;
-use CeusMedia\Cache\SimpleCacheException;
+use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
+use CeusMedia\Cache\SimpleCache\Exception as SimpleCacheException;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use CeusMedia\Cache\Util\FileLock;
-use CeusMedia\Common\Exception\Deprecation as DeprecationException;
 use CeusMedia\Common\FS\File\Editor as FileEditor;
+use CeusMedia\Cache\Util\AtomicFile;
 use DateInterval;
-use DateTime;
 use Exception;
-use RuntimeException;
 
 /**
  *	....
@@ -49,7 +48,7 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	/**	@var	string|NULL				$encoder */
 	protected ?string $encoder			= JsonEncoder::class;
 
-	public function __construct( $resource, ?string $context = NULL, ?int $expiration = NULL )
+	public function __construct( string $resource, ?string $context = NULL, ?int $expiration = NULL )
 	{
 		$this->resource	= $resource;
 		if( !file_exists( $resource ) )
@@ -68,46 +67,28 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function cleanup(): void
 	{
-		$this->lock->lock();
-		try{
-			$changed	= FALSE;
-			$contexts	= $this->decodeValue( $this->file->readString() ?? '[]' );
-			foreach( $contexts as $context => $entries ){
-				foreach( $entries as $key => $entry ){
-					if( $this->isExpiredEntry( $entry ) ){
-						unset( $contexts[$context][$key] );
-						$changed	= TRUE;
-					}
-				}
-			}
-			if( $changed )
-				file_put_contents( $this->resource, $this->encodeValue( $contexts ) );
-			$this->lock->unlock();
-		}
-		catch( Exception $e ){
-			$this->lock->unlock();
-			throw new RuntimeException( 'Cleanup failed: '.$e->getMessage() );
-		}
+		$this->modify( static fn( array &$contexts ): bool => TRUE );						//  write removes expired entries
 	}
 
 	/**
-	 *	Wipes clean the entire cache's keys.
+	 *	Wipes clean the cache's keys of current context, or of all contexts, if no context is set.
+	 *	Entries of nested contexts are not removed, if a context is set.
 	 *
 	 *	@access		public
 	 *	@return		bool		True on success and false on failure.
 	 */
 	public function clear(): bool
 	{
-		$this->lock->lock();
-		$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
-		if( isset( $entries[$this->context] ) ){
-			foreach( array_keys( $entries[$this->context] ) as $key ){
-				unset( $entries[$this->context][$key] );
-			}
-		}
-		file_put_contents( $this->resource, $this->encodeValue( $entries ) );
-		$this->lock->unlock();
-		return TRUE;
+		if( NULL === $this->context )
+			return $this->modify( static function( array &$contexts ): bool{
+				$contexts	= [];
+				return TRUE;
+			} );
+		$context	= $this->getStorageContext();
+		return $this->modify( static function( array &$contexts ) use ( $context ): bool{
+			unset( $contexts[$context] );
+			return TRUE;
+		} );
 	}
 
 	/**
@@ -115,44 +96,17 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	 *
 	 *	@access		public
 	 *	@param		string		$key		The unique cache key of the item to delete.
-	 *	@return		boolean		True if the item was successfully removed. False if there was an error.
+	 *	@return		boolean		True if the item was successfully removed (or was not existing). False if there was an error.
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value.
 	 */
 	public function delete( string $key ): bool
 	{
 		$this->checkKey( $key );
-		$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
-		if( !isset( $entries[$this->context][$key] ) )
-			return FALSE;
-		$this->lock->lock();
-		try{
-			unset( $entries[$this->context][$key] );
-			$this->file->writeString( $this->encodeValue( $entries ) );
-			$this->lock->unlock();
-		}
-		catch( Exception $e ){
-			$this->lock->unlock();
-			throw new RuntimeException( 'Removing cache key failed: '.$e->getMessage() );
-		}
-		return TRUE;
-	}
-
-	/**
-	 *	Not implemented, yet.
-	 *	Originally: Deletes multiple cache items in a single operation.
-	 *
-	 *	@param		iterable	$keys		A list of string-based keys to be deleted.
-	 *	@return		boolean		True if the items were successfully removed. False if there was an error.
-	 *	@throws		SimpleCacheInvalidArgumentException		if $keys is neither an array nor a Traversable,
-	 *												or if any of the $keys are not a legal value.
-	 */
-	public function deleteMultiple( iterable $keys ): bool
-	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		foreach( $keys as $key )
-			$this->delete( $key );
-		return TRUE;
+		$context	= $this->getStorageContext();
+		return $this->modify( static function( array &$contexts ) use ( $context, $key ): bool{
+			unset( $contexts[$context][$key] );
+			return TRUE;
+		} );
 	}
 
 	/**
@@ -180,15 +134,8 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	public function get( string $key, mixed $default = NULL ): mixed
 	{
 		$this->checkKey( $key );
-		$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
-		if( !isset( $entries[$this->context][$key] ) )
-			return $default;
-		$entry	= $entries[$this->context][$key];
-		if( $this->isExpiredEntry( $entry ) ){
-			$this->delete( $key );
-			return $default;
-		}
-		return unserialize( $entry['value'] );
+		[$isHit, $value]	= $this->readEntry( $key );
+		return $isHit ? $value : $default;
 	}
 
 	/**
@@ -207,15 +154,7 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	public function has( string $key ): bool
 	{
 		$this->checkKey( $key );
-		$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
-		if( !isset( $entries[$this->context][$key] ) )
-			return FALSE;
-		$entry	= $entries[$this->context][$key];
-		if( $this->isExpiredEntry( $entry ) ){
-			$this->delete( $key );
-			return FALSE;
-		}
-		return TRUE;
+		return $this->readEntry( $key )[0];
 	}
 
 	/**
@@ -226,36 +165,11 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function index(): array
 	{
-		$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
-		if( !isset( $entries[$this->context] ) )
-			return array();
-		if( 0 !== $this->expiration ){
-			foreach( $entries[$this->context] as $key => $entry ){
-				if( $this->isExpiredEntry( $entry ) ){
-					/** @noinspection PhpUnhandledExceptionInspection */
-					$this->delete( $key );
-					unset( $entries[$this->context][$key] );
-				}
-			}
-		}
-		return array_keys( $entries[$this->context] );
-	}
-
-	/**
-	 *	Deprecated alias of delete.
-	 *	@access		public
-	 *	@param		string		$key		Data pair key
-	 *	@return		boolean
-	 *	@deprecated	use delete instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection PhpUnusedParameterInspection
-	 */
-	public function remove( string $key ): bool
-	{
-		throw DeprecationException::create()
-			->setMessage( 'Deprecated' )
-			->setSuggestion( 'Use delete instead' );
-//		return $this->delete( $key );
+		$list	= [];
+		foreach( $this->readContexts()[$this->getStorageContext()] ?? [] as $key => $entry )
+			if( is_array( $entry ) && !$this->isExpiredEntry( $entry ) )
+				$list[]	= (string) $key;
+		return $list;
 	}
 
 	/**
@@ -270,41 +184,26 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	 *	@return		boolean		True on success and false on failure.
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value.
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
-		$this->lock->lock();
-		try{
-			if( is_object( $value ) || is_resource( $value ) )
-				throw new SimpleCacheInvalidArgumentException( 'Value must not be an object or resource' );
-			if( $value === NULL || $value === '' )
-				return $this->delete( $key );
-			$ttl	= $ttl ?? $this->expiration;
-			if( 0 === $ttl )
-				throw new SimpleCacheInvalidArgumentException( 'TTL must be given on this adapter' );
-			if( is_int( $ttl ) )
-				$ttl	= new DateInterval( 'PT'.$ttl.'S' );
-			$expiresAt	= (new DateTime)->add( $ttl )->format( 'U' );
-
-			$entries	= $this->decodeValue( $this->file->readString() ?? '[]' );
-			if( !isset( $entries[$this->context] ) )
-				$entries[$this->context]	= [];
-
-			$entries[$this->context][$key] = array(
-				'value'		=> serialize( $value ),
-				'timestamp'	=> time(),
-				'expires'	=> $expiresAt,
-	//			'tags'		=> $tags,
-			);
-			$this->file->writeString( $this->encodeValue( $entries ) );
-			$this->lock->unlock();
+		if( is_resource( $value ) )
+			throw new SimpleCacheInvalidArgumentException( 'Value must not be a resource' );
+		$expiresAt	= $this->getExpiresAt( $ttl );
+		if( $this->isExpiredAt( $expiresAt ) ){
+			$this->delete( $key );
 			return TRUE;
 		}
-		catch( Exception $e ){
-			$this->lock->unlock();
-			throw new RuntimeException( 'Setting cache key failed: '.$e->getMessage() );
-		}
-//		return FALSE;
+		$context	= $this->getStorageContext();
+		$entry		= [
+			'value'		=> base64_encode( SerialEncoder::encode( [$value] ) ),
+			'timestamp'	=> time(),
+			'expires'	=> $expiresAt,
+		];
+		return $this->modify( static function( array &$contexts ) use ( $context, $key, $entry ): bool{
+			$contexts[$context][$key]	= $entry;
+			return TRUE;
+		} );
 	}
 
 	/**
@@ -315,38 +214,112 @@ class JsonFile extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function setContext( ?string $context = NULL ): SimpleCacheInterface
 	{
-		if( NULL === $context || '' === $context )
-			$context	= 'default';
-		return parent::setContext( $context );
-	}
-
-	/**
-	 *	Not implemented, yet.
-	 *	Originally: Persists a set of key => value pairs in the cache, with an optional TTL.
-	 *
-	 *	@param		iterable				$values		A list of key => value pairs for a multiple-set operation.
-	 *	@param		DateInterval|int|NULL	$ttl		Optional. The TTL value of this item. If no value is sent and
-	 *													the driver supports TTL then the library may set a default value
-	 *													for it or let the driver take care of that.
-	 *	@return		bool		True on success and false on failure.
-	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
-	 *	@throws		SimpleCacheException				if writing data failed
-	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
-	{
-		return parent::setMultiple( $values, $ttl );
+		return parent::setContext( '' === $context || 'default' === $context ? NULL : $context );
 	}
 
 	//  --  PROTECTED  --  //
 
+	/**
+	 *	Returns name of context within JSON structure, "default" for entries without context.
+	 *	@access		protected
+	 *	@return		string
+	 */
+	protected function getStorageContext(): string
+	{
+		return $this->context ?? 'default';
+	}
+
+	/**
+	 *	@param		array		$entry
+	 *	@return		bool
+	 */
 	protected function isExpiredEntry( array $entry ): bool
 	{
-		if( 0 !== $this->expiration ){
-			$now	= time();
-			$age	= (int) $entry['timestamp'] + $this->expiration;
-			if( $age <= $now || $entry['expires'] <= $now )
-				return TRUE;
+		$expiresAt	= $entry['expires'] ?? NULL;
+		if( NULL === $expiresAt || 0 === (int) $expiresAt )								//  no expiration
+			return FALSE;
+		return $this->isExpiredAt( (int) $expiresAt );
+	}
+
+	/**
+	 *	Reads data, applies changes by callback and writes data, while file is locked.
+	 *	Expired entries of all contexts are removed on write.
+	 *	@access		protected
+	 *	@param		callable(array): bool	$callback	Callback to change map of contexts and entries by reference
+	 *	@return		bool		Result of callback
+	 *	@throws		SimpleCacheException	if reading or writing data failed
+	 */
+	protected function modify( callable $callback ): bool
+	{
+		$this->lock->lock();
+		try{
+			$contexts	= $this->readContexts();
+			$result		= $callback( $contexts );
+			foreach( $contexts as $context => $entries ){
+				foreach( $entries as $key => $entry )
+					if( !is_array( $entry ) || $this->isExpiredEntry( $entry ) )
+						unset( $contexts[$context][$key] );
+				if( [] === $contexts[$context] )
+					unset( $contexts[$context] );
+			}
+			AtomicFile::write( $this->resource, $this->encodeValue( $contexts ) );
+			return $result;
 		}
-		return FALSE;
+		catch( Exception $e ){
+			throw new SimpleCacheException( 'Writing data failed: '.$e->getMessage(), 0, $e );
+		}
+		finally{
+			$this->lock->unlock();
+		}
+	}
+
+	/**
+	 *	Reads map of contexts and their entries from file.
+	 *	An empty or corrupt file is handled as empty cache, so it will be repaired on next write.
+	 *	@access		protected
+	 *	@return		array<int|string,array<int|string,mixed>>	Keys may be integers, since PHP converts numeric string keys
+	 *	@throws		SimpleCacheException	if file is not readable
+	 */
+	protected function readContexts(): array
+	{
+		try{
+			$content	= $this->file->readString() ?? '';
+		}
+		catch( Exception $e ){
+			throw new SimpleCacheException( 'Reading data failed: '.$e->getMessage(), 0, $e );
+		}
+		$contexts	= $this->decodeValueOrNull( $content );
+		return is_array( $contexts ) ? $contexts : [];
+	}
+
+	/**
+	 *	Reads and decodes an entry of current context. Expired or invalid entries are reported as miss.
+	 *	Values are decoded by Serial encoder, so restrictions by Serial::setAllowedClasses() apply.
+	 *	@access		protected
+	 *	@param		string		$key
+	 *	@return		array{0: bool, 1: mixed}	Pair of hit flag and value
+	 *	@throws		SimpleCacheException	if file is not readable
+	 */
+	protected function readEntry( string $key ): array
+	{
+		$entry	= $this->readContexts()[$this->getStorageContext()][$key] ?? NULL;
+		if( !is_array( $entry ) || $this->isExpiredEntry( $entry ) || !is_string( $entry['value'] ?? NULL ) )
+			return [FALSE, NULL];
+		$serial	= base64_decode( $entry['value'], TRUE );
+		if( FALSE === $serial )																//  e.g. old storage format
+			return [FALSE, NULL];
+		set_error_handler( static fn(): bool => TRUE );
+		try{
+			$wrapper	= SerialEncoder::decode( $serial );
+		}
+		catch( \Throwable ){
+			$wrapper	= NULL;
+		}
+		finally{
+			restore_error_handler();
+		}
+		if( !is_array( $wrapper ) || !array_key_exists( 0, $wrapper ) )
+			return [FALSE, NULL];
+		return [TRUE, $wrapper[0]];
 	}
 }

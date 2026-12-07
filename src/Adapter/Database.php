@@ -16,12 +16,10 @@ use CeusMedia\Cache\Encoder\Igbinary as IgbinaryEncoder;
 use CeusMedia\Cache\Encoder\JSON as JsonEncoder;
 use CeusMedia\Cache\Encoder\Msgpack as MsgpackEncoder;
 use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
-use CeusMedia\Cache\SimpleCacheException;
+use CeusMedia\Cache\SimpleCache\Exception as SimpleCacheException;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
-use CeusMedia\Common\Exception\Deprecation as DeprecationException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use DateInterval;
-use DateTime;
 use InvalidArgumentException;
 use PDO;
 use PDOException;
@@ -45,10 +43,13 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 	];
 
 	/**	@var	string|NULL				$encoder */
-	protected ?string $encoder			= JsonEncoder::class;
+	protected ?string $encoder			= SerialEncoder::class;
 
 	/** @var		string				$tableName		... */
 	protected string $tableName			= 'cache';
+
+	/**	@var	string					SQL condition for entries not expired, needs parameter :now */
+	protected const SQL_NOT_EXPIRED		= '(expiration = 0 OR expiration > :now)';
 
 	/**	@var	PDO						$resource		PDO database connection */
 	protected PDO $resource;
@@ -78,22 +79,28 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 	}
 
 	/**
-	 *	Wipes clean the entire cache's keys.
+	 *	Wipes clean the cache's keys of current context, or of all contexts, if no context is set.
+	 *	Entries of nested contexts are not removed, if a context is set.
 	 *
 	 *	@access		public
 	 *	@return		bool		True on success and false on failure.
 	 */
 	public function clear(): bool
 	{
-		if( NULL !== $this->context && '' !== $this->context ){
+		try{
+			if( NULL !== $this->context && '' !== $this->context ){
+				/** @noinspection SqlResolve */
+				$query		= sprintf( 'DELETE FROM %s WHERE context=:context', $this->tableName );
+				return $this->resource->prepare( $query )->execute( ['context' => $this->context] );
+			}
 			/** @noinspection SqlResolve */
-			$query		= sprintf( 'DELETE FROM %s WHERE context=:context', $this->tableName );
-			return $this->resource->prepare( $query )->execute( ['context' => $this->context] );
+			/** @noinspection SqlWithoutWhere */
+			$query	= sprintf( 'DELETE FROM %s', $this->tableName );
+			return $this->resource->prepare( $query )->execute();
 		}
-		/** @noinspection SqlResolve */
-		/** @noinspection SqlWithoutWhere */
-		$query	= sprintf( 'DELETE FROM %s', $this->tableName );
-		return $this->resource->prepare( $query )->execute();
+		catch( PDOException $e ){
+			throw new SimpleCacheException( 'Clearing cache failed', 0, $e );
+		}
 	}
 
 	/**
@@ -101,19 +108,23 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 	 *
 	 *	@access		public
 	 *	@param		string		$key		The unique cache key of the item to delete.
-	 *	@return		boolean		True if the item was successfully removed. False if there was an error.
+	 *	@return		boolean		True if the item was successfully removed (or was not existing). False if there was an error.
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value.
 	 */
 	public function delete( string $key ): bool
 	{
 		$this->checkKey( $key );
 		/** @noinspection SqlResolve */
-		$query	= vsprintf( 'DELETE FROM %s WHERE context="%s" AND hash="%s"', [
-			$this->tableName,
-			$this->context,
-			$key,
-		] );
-		return (bool) $this->resource->exec( $query );
+		$query	= sprintf( 'DELETE FROM %s WHERE context=:context AND hash=:hash', $this->tableName );
+		try{
+			return $this->resource->prepare( $query )->execute( [
+				'context'	=> $this->context ?? '',
+				'hash'		=> $key,
+			] );
+		}
+		catch( PDOException $e ){
+			throw new SimpleCacheException( 'Deleting data failed', 0, $e );
+		}
 	}
 
 	/**
@@ -126,16 +137,21 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function deleteMultiple( iterable $keys ): bool
 	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		$keyList	= array_map( static fn( string $key ) => '"'.$key.'"', (array) $keys );
+		$keys	= $this->normalizeKeys( $keys );
+		if( 0 === count( $keys ) )
+			return TRUE;
 		/** @noinspection SqlResolve */
-		$query	= vsprintf( 'DELETE FROM %s WHERE context="%s" AND hash IN (%s)', [
+		$query	= sprintf( 'DELETE FROM %s WHERE context=? AND hash IN (%s)',
 			$this->tableName,
-			$this->context ?? '',
-			join( ',', $keyList ),
-		] );
-		return (bool) $this->resource->exec( $query );
+			join( ',', array_fill( 0, count( $keys ), '?' ) )
+		);
+		try{
+			$statement	= $this->resource->prepare( $query );
+			return $statement->execute( array_merge( [$this->context ?? ''], $keys ) );
+		}
+		catch( PDOException $e ){
+			throw new SimpleCacheException( 'Deleting data failed', 0, $e );
+		}
 	}
 
 	/**
@@ -165,12 +181,13 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 	{
 		$this->checkKey( $key );
 		/** @noinspection SqlResolve */
-		$query		= 'SELECT value FROM '.$this->tableName.' WHERE context=:context AND hash=:hash LIMIT 0, 1';
+		$query		= 'SELECT value FROM '.$this->tableName.' WHERE context=:context AND hash=:hash AND '.self::SQL_NOT_EXPIRED.' ORDER BY timestamp DESC LIMIT 1';
 		try{
 			$statement	= $this->resource->prepare( $query );
 			$statement->execute( [
 				'context'	=> $this->context ?? '',
 				'hash'		=> $key,
+				'now'		=> time(),
 			] );
 			$data	= $statement->fetch( PDO::FETCH_OBJ );										//  fetch row object
 			if( FALSE !== $data )																		//  no row found
@@ -180,26 +197,6 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 			throw new SimpleCacheException( 'Table "'.$this->tableName.'" not found or invalid' );		//  inform about invalid table
 		}
 		return $default;																		//  quit with empty result
-	}
-
-	/**
-	 *	Obtains multiple cache items by their unique keys.
-	 *
-	 *	@param		iterable	$keys		A list of keys that can obtained in a single operation.
-	 *	@param		mixed		$default	Default value to return for keys that do not exist.
-	 *	@return		array<string,mixed>		A list of key => value pairs. Cache keys that do not exist or are stale will have $default as value.
-	 *	@throws		SimpleCacheInvalidArgumentException	if any of the $keys are not a legal value.
-	 *	@throws		SimpleCacheException				if reading data failed
-	 */
-	public function getMultiple( iterable $keys, mixed $default = NULL ): array
-	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		$list	= [];
-		/** @var string $key */
-		foreach( $keys as $key )
-			$list[$key]	= $this->get( $key );
-		return $list;
 	}
 
 	/**
@@ -220,14 +217,15 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 	{
 		$this->checkKey( $key );
 		/** @noinspection SqlResolve */
-		$query		= 'SELECT COUNT(value) as count FROM %s WHERE context=:context AND hash=:hash';
+		$query		= 'SELECT COUNT(*) FROM %s WHERE context=:context AND hash=:hash AND '.self::SQL_NOT_EXPIRED;
 		try{
 			$statement	= $this->resource->prepare( sprintf( $query, $this->tableName ) );
 			$statement->execute( [
 				'context'	=> $this->context ?? '',
 				'hash'		=> $key,
+				'now'		=> time(),
 			] );
-			return (bool) $statement->fetch( PDO::FETCH_OBJ )->count;
+			return 0 < (int) $statement->fetchColumn();
 		}
 		catch( PDOException ){
 			throw new SimpleCacheException( 'Table "'.$this->tableName.'" not found or invalid' );		//  inform about invalid table
@@ -242,16 +240,9 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function index(): array
 	{
-		if( NULL !== $this->context && '' !== $this->context ){
-			/** @noinspection SqlResolve */
-			$query		= 'SELECT hash FROM %s WHERE context=:context';
-			$parameters	= ['context' => $this->context];
-		}
-		else{
-			/** @noinspection SqlResolve */
-			$query		= 'SELECT hash FROM %s';
-			$parameters	= [];
-		}
+		/** @noinspection SqlResolve */
+		$query		= 'SELECT hash FROM %s WHERE context=:context AND '.self::SQL_NOT_EXPIRED;
+		$parameters	= ['context' => $this->context ?? '', 'now' => time()];
 		try{
 			$list		= [];
 			$statement	= $this->resource->prepare( sprintf( $query, $this->tableName ) );
@@ -260,26 +251,9 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 				$list[]	= $row->hash;
 			return $list;
 		}
-		catch( PDOException ){
-			throw new SimpleCacheException( 'Table "'.$this->tableName.'" not found or invalid' );		//  inform about invalid table
+		catch( PDOException $e ){
+			throw new SimpleCacheException( 'Table "'.$this->tableName.'" not found or invalid', 0, $e );
 		}
-	}
-
-	/**
-	 *	Deprecated alias of delete.
-	 *	@access		public
-	 *	@param		string		$key		Data pair key
-	 *	@return		boolean
-	 *	@deprecated	use delete instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection PhpUnusedParameterInspection
-	 */
-	public function remove( string $key ): bool
-	{
-		throw DeprecationException::create()
-			->setMessage( 'Deprecated' )
-			->setSuggestion( 'Use delete instead' );
-//		return $this->delete( $key );
 	}
 
 	/**
@@ -295,49 +269,41 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value.
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
 		if( is_resource( $value ) )
-			throw new InvalidArgumentException( 'Value must not be a resource' );
+			throw new SimpleCacheInvalidArgumentException( 'Value must not be a resource' );
 
-		$ttl	= NULL !== $ttl ? $ttl : $this->expiration;
-		if( 0 === $ttl )
-			throw new InvalidArgumentException( 'TTL must be given on this adapter' );
-		if( is_int( $ttl ) )
-			/** @noinspection PhpUnhandledExceptionInspection */
-			$ttl	= new DateInterval( 'PT'.$ttl.'S' );
-		$expiresAt	= (int) (new DateTime)->add( $ttl )->format( 'U' );
-
-		if( $this->has( $key ) ){
-			$query	= vsprintf( 'UPDATE %s SET %s WHERE %s', [
-				$this->tableName,
-				join( ', ', [
-					'value=:value',
-					'timestamp=:timestamp',
-					'expiration=:expiration',
-				] ),
-				join( ' AND ', [
-					'context=:context',
-					'hash=:hash',
-				] ),
-			] );
+		$expiresAt	= $this->getExpiresAt( $ttl );
+		if( $this->isExpiredAt( $expiresAt ) ){
+			$this->delete( $key );
+			return TRUE;
 		}
-		else{
-			$query	= vsprintf( 'INSERT INTO %s (%s) VALUES (%s)', [
-				$this->tableName,
-				join( ', ', ['context', 'hash', 'value', 'timestamp', 'expiration'] ),
-				join( ', ', [':context', ':hash', ':value', ':timestamp', ':expiration'] )
-			] );
-		}
-		$statement	= $this->resource->prepare( $query );
-		$statement->bindValue( 'context', $this->context ?? '' );
-		$statement->bindValue( 'hash', $key );
-		$statement->bindValue( 'value', $this->encodeValue( $value ) );
-		$statement->bindValue( 'timestamp', time() );
-		$statement->bindValue( 'expiration', $expiresAt );
+		$parameters	= [
+			'context'		=> $this->context ?? '',
+			'hash'			=> $key,
+			'value'			=> $this->encodeValue( $value ),
+			'timestamp'		=> time(),
+			'expiration'	=> $expiresAt ?? 0,													//  0 = never expires
+		];
+		/** @noinspection SqlResolve */
+		$update	= sprintf( 'UPDATE %s SET value=:value, timestamp=:timestamp, expiration=:expiration WHERE context=:context AND hash=:hash', $this->tableName );
+		/** @noinspection SqlResolve */
+		$insert	= sprintf( 'INSERT INTO %s (context, hash, value, timestamp, expiration) VALUES (:context, :hash, :value, :timestamp, :expiration)', $this->tableName );
 		try{
-			return $statement->execute();
+			//  update existing row first, insert otherwise - no check before, to avoid race conditions
+			$statement	= $this->resource->prepare( $update );
+			$statement->execute( $parameters );
+			if( 0 < $statement->rowCount() )
+				return TRUE;
+			try{
+				return $this->resource->prepare( $insert )->execute( $parameters );
+			}
+			catch( PDOException ){
+				//  row has been inserted meanwhile by another process (or MySQL reported no changed rows): update again
+				return $this->resource->prepare( $update )->execute( $parameters );
+			}
 		}
 		catch( PDOException $e ){
 			throw new SimpleCacheException( 'Writing data to database failed', 0, $e );
@@ -356,12 +322,12 @@ class Database extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException		if any of the $values are not a legal value.
 	 *	@throws		SimpleCacheException				if writing data failed
 	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
+	public function setMultiple( iterable $values, DateInterval|int|null $ttl = NULL ): bool
 	{
-		foreach( $values as $key => $value )
-			$this->checkKey( $key );
-		foreach( $values as $key => $value )
-			$this->set( $key, $value, $ttl );
-		return TRUE;
+		$result	= TRUE;
+		foreach( $this->normalizeValues( $values ) as $key => $value )
+			$result	= $this->set( (string) $key, $value, $ttl ) && $result;
+		return $result;
 	}
+
 }

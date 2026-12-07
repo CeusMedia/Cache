@@ -3,8 +3,8 @@
 namespace CeusMedia\CacheTest\Integration\Adapter;
 
 use CeusMedia\Cache\Adapter\SerialFile as SerialFileAdapter;
-use CeusMedia\Cache\SimpleCacheException;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
+use CeusMedia\Cache\SimpleCache\Exception as SimpleCacheException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use CeusMedia\CacheTest\TestCase;
 use CeusMedia\Common\FS\File\Editor;
 use CeusMedia\Common\FS\Folder;
@@ -18,7 +18,7 @@ class SerialFileTest extends AdapterTestCase
 	{
 		$adapter	= new SerialFileAdapter( $this->filePath, 'context', 120 );
 
-		Editor::save( $this->filePath, serialize( ['key1' => 'value1'] ) );
+		Editor::save( $this->filePath, serialize( $this->wrap( ['key1' => 'value1'] ) ) );
 		self::assertFileExists( $this->filePath );
 		self::assertEquals( 'context', $adapter->getContext() );
 		self::assertEquals( 120, $adapter->getExpiration() );
@@ -27,19 +27,25 @@ class SerialFileTest extends AdapterTestCase
 	/** @noinspection PhpUnhandledExceptionInspection */
 	public function test_clear(): void
 	{
-		Editor::save( $this->filePath, serialize( ['key1' => 'value1'] ) );
+		Editor::save( $this->filePath, serialize( $this->wrap( ['key1' => 'value1'] ) ) );
 		self::assertEquals( ['key1'], $this->adapter->index() );
 		self::assertTrue( $this->adapter->clear() );
 		self::assertEquals( [], $this->adapter->index() );
 		self::assertTrue( $this->adapter->clear() );
 
-		Editor::save( $this->filePath, serialize( ['a1' => 'value1', 'b1' => 'value2'] ) );
+		Editor::save( $this->filePath, serialize( $this->wrap( ['a1' => 'value1', 'b1' => 'value2'] ) ) );
 		self::assertEquals( ['a1', 'b1'], $this->adapter->index() );
+		$this->adapter->setContext( 'a' );
+		self::assertEquals( [], $this->adapter->index(), 'Contexts are separated' );
+		$this->adapter->set( '1', 'value1' );
+		$this->adapter->setContext( 'b' );
+		$this->adapter->set( '1', 'value2' );
 		$this->adapter->setContext( 'a' );
 		self::assertTrue( $this->adapter->clear() );
 		self::assertEquals( [], $this->adapter->index() );
 		$this->adapter->setContext( 'b' );
 		self::assertEquals( ['1'], $this->adapter->index() );
+		self::assertEquals( 'value2', $this->adapter->get( '1' ) );
 	}
 
 	public function test_delete(): void
@@ -105,14 +111,16 @@ class SerialFileTest extends AdapterTestCase
 	{
 		self::assertEquals( [], $this->adapter->index() );
 
-		Editor::saveArray( $this->filePath, [serialize( ['key1' => 'value1'] )] );
+		Editor::saveArray( $this->filePath, [serialize( $this->wrap( ['key1' => 'value1'] ) )] );
 		self::assertEquals( ['key1'], $this->adapter->index() );
 
-		Editor::saveArray( $this->filePath, [serialize( ['key1' => 'value1', 'key2' => 'value2'] )] );
+		Editor::saveArray( $this->filePath, [serialize( $this->wrap( ['key1' => 'value1', 'key2' => 'value2'] ) )] );
 		self::assertEquals( ['key1', 'key2'], $this->adapter->index() );
 		self::assertEquals( ['key1' => 'value1', 'key2' => 'value2'], $this->adapter->getMultiple( ['key1', 'key2'] ) );
 
 		$this->adapter->setContext( 'key' );
+		self::assertEquals( [], $this->adapter->index(), 'Contexts are separated' );
+		$this->adapter->setMultiple( ['1' => 'value1', '2' => 'value2'] );
 		self::assertEquals( ['1', '2'], $this->adapter->index() );
 		self::assertEquals( ['1' => 'value1', '2' => 'value2'], $this->adapter->getMultiple( ['1', '2'] ) );
 	}
@@ -135,12 +143,14 @@ class SerialFileTest extends AdapterTestCase
 	/** @noinspection PhpUnhandledExceptionInspection */
 	public function test_index(): void
 	{
-		Editor::saveArray( $this->filePath, [serialize( ['key1' => 'value1', 'key2' => 'value2'] )] );
+		Editor::saveArray( $this->filePath, [serialize( $this->wrap( ['key1' => 'value1', 'key2' => 'value2'] ) )] );
 		self::assertEquals( ['key1' => 'value1', 'key2' => 'value2'], $this->adapter->getMultiple( ['key1', 'key2'] ) );
 		self::assertEquals( ['key1' => 'value1'], $this->adapter->getMultiple( ['key1'] ) );
 		self::assertEquals( ['key2' => 'value2'], $this->adapter->getMultiple( ['key2'] ) );
 
 		$this->adapter->setContext( 'key' );
+		self::assertEquals( [], $this->adapter->index(), 'Contexts are separated' );
+		$this->adapter->setMultiple( ['1' => 'value1', '2' => 'value2'] );
 		self::assertEquals( ['1' => 'value1', '2' => 'value2'], $this->adapter->getMultiple( ['1', '2'] ) );
 		self::assertEquals( ['1' => 'value1'], $this->adapter->getMultiple( ['1'] ) );
 		self::assertEquals( ['2' => 'value2'], $this->adapter->getMultiple( ['2'] ) );
@@ -161,6 +171,8 @@ class SerialFileTest extends AdapterTestCase
 		self::assertEquals( 'value2', $this->adapter->get( 'key2' ) );
 
 		$this->adapter->setContext( 'key' );
+		self::assertEquals( [], $this->adapter->index(), 'Contexts are separated' );
+		$this->adapter->setMultiple( ['1' => 'value1', '2' => 'value2'] );
 		$this->adapter->set( '2', 'value2_updated' );
 		$this->adapter->set( '3', 'value3' );
 		self::assertEquals( ['1', '2', '3'], $this->adapter->index() );
@@ -209,6 +221,16 @@ class SerialFileTest extends AdapterTestCase
 
 	//  --  PROTECTED  --  //
 
+	/**
+	 *	Wraps values into envelopes of storage format.
+	 *	@param		array<string,mixed>		$values
+	 *	@return		array<string,array{expires: NULL, value: mixed}>
+	 */
+	protected function wrap( array $values ): array
+	{
+		return array_map( static fn( mixed $value ): array => ['expires' => NULL, 'value' => $value], $values );
+	}
+
 	/** @noinspection PhpUnhandledExceptionInspection */
 	protected function setUp(): void
 	{
@@ -224,5 +246,6 @@ class SerialFileTest extends AdapterTestCase
 	protected function tearDown(): void
 	{
 		@unlink( $this->filePath );
+		@unlink( $this->filePath.'.lock' );
 	}
 }

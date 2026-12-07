@@ -4,6 +4,7 @@
 namespace CeusMedia\CacheTest\Integration\Adapter;
 
 use CeusMedia\Cache\Adapter\Folder as FolderAdapter;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 
 class FolderTest extends AdapterTestCase
 {
@@ -194,6 +195,42 @@ class FolderTest extends AdapterTestCase
 	public function test_setEncoder_withException(): void
 	{
 		parent::testSetEncoder_withException();
+	}
+
+	public function test_set_withException_reservedCharacters(): void
+	{
+		foreach( ['sub/key', 'a:b', 'a{b}', 'a(b)', 'a@b', 'a\\b'] as $key ){
+			try{
+				$this->adapter->set( $key, 'value' );
+				self::fail( 'Key "'.$key.'" should be rejected' );
+			}
+			catch( SimpleCacheInvalidArgumentException ){
+				self::assertFalse( file_exists( $this->path.$key ) );
+			}
+		}
+	}
+
+	/**
+	 *	@return		array<array<string>>
+	 */
+	public static function provideTraversalKeys(): array
+	{
+		return [['..'], ['.'], ['../escaped'], ['../../escaped'], ['a/../../escaped'], ['/absolute'], ['a//b'], ['a/./b'], ['a/..']];
+	}
+
+	/**
+	 *	@dataProvider	provideTraversalKeys
+	 */
+	public function test_set_withException_pathTraversal( string $key ): void
+	{
+		$this->expectException( SimpleCacheInvalidArgumentException::class );
+		$this->adapter->set( $key, 'nothing' );
+	}
+
+	public function test_setContext_withException_pathTraversal(): void
+	{
+		$this->expectException( SimpleCacheInvalidArgumentException::class );
+		$this->adapter->setContext( '../outside' );
 	}
 
 	//  --  PROTECTED  --  //

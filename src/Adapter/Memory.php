@@ -14,10 +14,9 @@ namespace CeusMedia\Cache\Adapter;
 use CeusMedia\Cache\Encoder\JSON as JsonEncoder;
 use CeusMedia\Cache\Encoder\Noop as NoopEncoder;
 use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
-use CeusMedia\Cache\SimpleCacheException;
+use CeusMedia\Cache\SimpleCache\Exception as SimpleCacheException;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
-use CeusMedia\Common\Exception\Deprecation as DeprecationException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use DateInterval;
 
 /**
@@ -29,7 +28,7 @@ use DateInterval;
  */
 class Memory extends AbstractAdapter implements SimpleCacheInterface
 {
-	/**	@var	array					$data */
+	/**	@var	array<int|string,array{0: string|NULL, 1: mixed, 2: int|NULL}>	$data	Map of keys and triples of used encoder class (NULL = not encoded), payload and expiration timestamp (NULL = never) */
 	protected array $data				= [];
 
 	/**	@var	array					$enabledEncoders	List of allowed encoder classes */
@@ -50,7 +49,7 @@ class Memory extends AbstractAdapter implements SimpleCacheInterface
 	 *	@param		integer|NULL	$expiration		Data lifetime in seconds or expiration timestamp
 	 *	@return		void
 	 */
-	public function __construct( $resource, ?string $context = NULL, ?int $expiration = NULL )
+	public function __construct( mixed $resource = NULL, ?string $context = NULL, ?int $expiration = NULL )		// @phpstan-ignore constructor.unusedParameter (same signature for all adapters, used by factory)
 	{
 		if( $context !== NULL )
 			$this->setContext( $context );
@@ -59,20 +58,17 @@ class Memory extends AbstractAdapter implements SimpleCacheInterface
 	}
 
 	/**
-	 *	Wipes clean the entire cache's keys.
+	 *	Wipes clean the cache's keys of current context, or of all contexts, if no context is set.
+	 *	Entries of nested contexts are not removed, if a context is set.
 	 *
 	 *	@access		public
 	 *	@return		bool		True on success and false on failure.
 	 */
 	public function clear(): bool
 	{
-		if( NULL !== $this->context && '' !== $this->context ){
-			foreach( $this->index() as $key )
-				unset( $this->data[$this->context.$key] );
-		}
-		else{
-			$this->data	= [];
-		}
+		foreach( array_keys( $this->data ) as $fullKey )
+			if( $this->isKeyToClear( (string) $fullKey ) )
+				unset( $this->data[$fullKey] );
 		return TRUE;
 	}
 
@@ -81,32 +77,13 @@ class Memory extends AbstractAdapter implements SimpleCacheInterface
 	 *
 	 *	@access		public
 	 *	@param		string		$key		The unique cache key of the item to delete.
-	 *	@return		boolean		True if the item was successfully removed. False if there was an error.
+	 *	@return		boolean		True if the item was successfully removed (or was not existing). False if there was an error.
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value
 	 */
 	public function delete( string $key ): bool
 	{
 		$this->checkKey( $key );
-		if( !$this->has( $key ) )
-			return FALSE;
-		unset( $this->data[$this->context.$key] );
-		return TRUE;
-	}
-
-	/**
-	 *	Not implemented, yet.
-	 *	Originally: Deletes multiple cache items in a single operation.
-	 *
-	 *	@param		iterable	$keys		A list of string-based keys to be deleted.
-	 *	@return		boolean		True if the items were successfully removed. False if there was an error.
-	 *	@throws		SimpleCacheInvalidArgumentException		if any of the $keys are not a legal value
-	 */
-	public function deleteMultiple( iterable $keys ): bool
-	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		foreach( $keys as $key )
-			$this->delete( $key );
+		unset( $this->data[$this->getKeyPrefix().$key] );
 		return TRUE;
 	}
 
@@ -135,9 +112,14 @@ class Memory extends AbstractAdapter implements SimpleCacheInterface
 	public function get( string $key, mixed $default = NULL ): mixed
 	{
 		$this->checkKey( $key );
-		if( isset( $this->data[$this->context.$key] ) )
-			return $this->decodeValue( $this->data[$this->context.$key] );
-		return $default;
+		if( !$this->isValidEntry( $this->getKeyPrefix().$key ) )
+			return $default;
+		[$encoder, $payload]	= $this->data[$this->getKeyPrefix().$key];
+		if( NULL === $encoder )
+			return $payload;
+		/** @var callable $callable */
+		$callable	= [$encoder, 'decode'];
+		return call_user_func( $callable, $payload );
 	}
 
 	/**
@@ -156,7 +138,7 @@ class Memory extends AbstractAdapter implements SimpleCacheInterface
 	public function has( string $key ): bool
 	{
 		$this->checkKey( $key );
-		return isset( $this->data[$this->context.$key] );
+		return $this->isValidEntry( $this->getKeyPrefix().$key );
 	}
 
 	/**
@@ -166,32 +148,13 @@ class Memory extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function index(): array
 	{
-		if( NULL !== $this->context ){
-			$list	= [];
-			$length	= strlen( $this->context );
-			foreach( $this->data as $key => $value )
-				if( str_starts_with( $key, $this->context ) )
-					$list[]	= substr( $key, $length );
-			return $list;
+		$list	= [];
+		foreach( array_keys( $this->data ) as $fullKey ){
+			$key	= $this->extractKeyOfContext( (string) $fullKey );
+			if( NULL !== $key && $this->isValidEntry( (string) $fullKey ) )
+				$list[]	= $key;
 		}
-		return array_keys( $this->data );
-	}
-
-	/**
-	 *	Deprecated alias of delete.
-	 *	@access		public
-	 *	@param		string		$key		Data pair key
-	 *	@return		boolean
-	 *	@deprecated	use delete instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection PhpUnusedParameterInspection
-	 */
-	public function remove( string $key ): bool
-	{
-		throw DeprecationException::create()
-			->setMessage( 'Deprecated' )
-			->setSuggestion( 'Use delete instead' );
-//		return $this->delete( $key );
+		return $list;
 	}
 
 	/**
@@ -206,51 +169,47 @@ class Memory extends AbstractAdapter implements SimpleCacheInterface
 	 *	@return		boolean		True on success and false on failure.
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
-		$this->data[$this->context.$key]	= $this->encodeValue( $value );
+		$expiresAt	= $this->getExpiresAt( $ttl );
+		if( $this->isExpiredAt( $expiresAt ) ){
+			unset( $this->data[$this->getKeyPrefix().$key] );
+			return TRUE;
+		}
+		$this->data[$this->getKeyPrefix().$key]	= $this->isRawMode()
+			? [NULL, $value, $expiresAt]
+			: [$this->encoder, $this->encodeValue( $value ), $expiresAt];
 		return TRUE;
-	}
-
-	/**
-	 *	Not implemented, yet.
-	 *	Originally: Persists a set of key => value pairs in the cache, with an optional TTL.
-	 *
-	 *	@param		iterable				$values		A list of key => value pairs for a multiple-set operation.
-	 *	@param		DateInterval|int|NULL	$ttl		Optional. The TTL value of this item. If no value is sent and
-	 *													the driver supports TTL then the library may set a default value
-	 *													for it or let the driver take care of that.
-	 *	@return		bool		True on success and false on failure.
-	 *	@throws		SimpleCacheInvalidArgumentException	if any of the given keys is invalid
-	 *	@throws		SimpleCacheException				if writing data failed
-	 */
-	public function setMultiple( iterable $values, DateInterval|int $ttl = NULL ): bool
-	{
-		return parent::setMultiple( $values, $ttl );
 	}
 
 	//  --  PROTECTED  --  //
 
 	/**
-	 *	Improve speed by skipping encoder.
+	 *	Indicates whether an entry exists and is not expired. Removes expired entry.
 	 *	@access		protected
-	 *	@param		string		$value		Value, will be reflected
-	 *	@return		string		Reflected value
+	 *	@param		string		$fullKey		Key including context
+	 *	@return		bool
 	 */
-	protected function decodeValue( string $value ): string
+	protected function isValidEntry( string $fullKey ): bool
 	{
-		return $value;
+		if( !array_key_exists( $fullKey, $this->data ) )
+			return FALSE;
+		if( !$this->isExpiredAt( $this->data[$fullKey][2] ) )
+			return TRUE;
+		unset( $this->data[$fullKey] );
+		return FALSE;
 	}
 
 	/**
-	*	Improve speed by skipping encoder.
+	 *	Indicates whether values are stored as they are, without encoding.
+	 *	This is the case for the Noop encoder (default) or no encoder at all.
+	 *	Values keep their type, but objects are stored by reference.
 	 *	@access		protected
-	 *	@param		mixed		$value		Value, will be reflected
-	 *	@return		string		Reflected value
+	 *	@return		bool
 	 */
-	protected function encodeValue( mixed $value ): string
+	protected function isRawMode(): bool
 	{
-		return strval( $value );
+		return NULL === $this->encoder || NoopEncoder::class === $this->encoder;
 	}
 }

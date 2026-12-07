@@ -15,13 +15,11 @@ use CeusMedia\Cache\Encoder\Igbinary as IgbinaryEncoder;
 use CeusMedia\Cache\Encoder\JSON as JsonEncoder;
 use CeusMedia\Cache\Encoder\Msgpack as MsgpackEncoder;
 use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
-use CeusMedia\Cache\SimpleCacheException;
+use CeusMedia\Cache\SimpleCache\Exception as SimpleCacheException;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use CeusMedia\Common\ADT\URL;
-use CeusMedia\Common\Exception\Deprecation as DeprecationException;
 use DateInterval;
-use DateTime;
 use InvalidArgumentException;
 use Redis as RedisClient;
 use RedisException;
@@ -45,7 +43,7 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 	];
 
 	/**	@var	string|NULL				$encoder */
-	protected ?string $encoder			= JsonEncoder::class;
+	protected ?string $encoder			= SerialEncoder::class;
 
 	/**	@var	RedisClient				$resource */
 	protected RedisClient $resource;
@@ -99,9 +97,6 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 			}
 		}
 
-		//  Enable Redis::scan()
-//		$redis->setOption( RedisClient::OPT_SCAN, RedisClient::SCAN_RETRY );
-
 
 		if( $context !== NULL )
 			$this->setContext( $context );
@@ -110,7 +105,10 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 	}
 
 	/**
-	 *	Wipes clean the entire cache's keys.
+	 *	Wipes clean the cache's keys of current context, or of all contexts, if no context is set.
+	 *	Without context, the whole selected Redis database is flushed, since keys of this cache cannot
+	 *	be told apart from other keys. Use a Redis database of its own for the cache (context suffix "@<number>").
+	 *	With context, only keys of this context are removed (not of nested contexts).
 	 *
 	 *	@access		public
 	 *	@return		bool		True on success and false on failure.
@@ -118,17 +116,16 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function clear(): bool
 	{
-		if( NULL === $this->context )
-			try{
-//				$this->resource->flushAll();
-				$this->resource->flushDB();
-			}
-			catch( RedisException $e ){
-				throw new SimpleCacheException( 'Failed to delete data: '.$e->getMessage(), 0, $e );
-			}
-		else{
-			foreach( $this->index() as $key )
-				$this->delete( $key );
+		try{
+			if( '' === $this->getKeyPrefix() )
+				return (bool) $this->resource->flushDB();
+			$prefix	= $this->getKeyPrefix();
+			$keys	= array_map( static fn( string $key ): string => $prefix.$key, $this->index() );
+			foreach( array_chunk( $keys, 1000 ) as $chunk )
+				$this->resource->unlink( $chunk );
+		}
+		catch( RedisException $e ){
+			throw new SimpleCacheException( 'Failed to delete data: '.$e->getMessage(), 0, $e );
 		}
 		return TRUE;
 	}
@@ -138,7 +135,7 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 	 *
 	 *	@access		public
 	 *	@param		string		$key		The unique cache key of the item to delete.
-	 *	@return		boolean		True if the item was successfully removed. False if there was an error.
+	 *	@return		boolean		True if the item was successfully removed (or was not existing). False if there was an error.
 	 *	@throws		SimpleCacheInvalidArgumentException	if the $key string is not a legal value
 	 *	@throws		SimpleCacheException				if deleting data failed
 	 */
@@ -146,30 +143,12 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 	{
 		$this->checkKey( $key );
 		try{
-			return 1 === $this->resource->unlink( $this->context.$key );
+			$this->resource->unlink( $this->getKeyPrefix().$key );
+			return TRUE;
 		}
 		catch( RedisException $e ){
 			throw new SimpleCacheException( 'Failed to delete data: '.$e->getMessage(), 0, $e );
 		}
-	}
-
-	/**
-	 *	Not implemented, yet.
-	 *	Originally: Deletes multiple cache items in a single operation.
-	 *
-	 *	@param		iterable	$keys		A list of string-based keys to be deleted.
-	 *	@return		boolean		True if the items were successfully removed. False if there was an error.
-	 *	@throws		SimpleCacheInvalidArgumentException	if any of the $keys are not a legal value
-	 *	@throws		SimpleCacheException				if deleting data failed
-	 */
-	public function deleteMultiple( iterable $keys ): bool
-	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		/** @var string $key */
-		foreach( $keys as $key )
-			$this->delete( $key );
-		return TRUE;
 	}
 
 	/**
@@ -201,7 +180,7 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 		$this->checkKey( $key );
 		try{
 			/** @var string|FALSE $data */
-			$data	= $this->resource->get( $this->context.$key );
+			$data	= $this->resource->get( $this->getKeyPrefix().$key );
 			if( FALSE !== $data )
 				return $this->decodeValue( $data );
 			return $default;
@@ -209,27 +188,6 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 		catch( RedisException $e ){
 			throw new SimpleCacheException( 'Failed to read data: '.$e->getMessage(), 0, $e );
 		}
-	}
-
-	/**
-	 *	Not implemented, yet.
-	 *	Originally: Obtains multiple cache items by their unique keys.
-	 *
-	 *	@param		iterable	$keys		A list of keys that can obtained in a single operation.
-	 *	@param		mixed		$default	Default value to return for keys that do not exist.
-	 *	@return		array<string,mixed>		A list of key => value pairs. Cache keys that do not exist or are stale will have $default as value.
-	 *	@throws		SimpleCacheInvalidArgumentException		if any of the $keys are not a legal value
-	 *	@todo		implement mget
-	 */
-	public function getMultiple( iterable $keys, mixed $default = NULL ): array
-	{
-		$list	= [];
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		/** @var string $key */
-		foreach( $keys as $key )
-			$list[$key]	= $this->get( $key );
-		return $list;
 	}
 
 	/**
@@ -248,7 +206,13 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function has( string $key ): bool
 	{
-		return $this->get( $key ) !== NULL;
+		$this->checkKey( $key );
+		try{
+			return 0 < (int) $this->resource->exists( $this->getKeyPrefix().$key );
+		}
+		catch( RedisException $e ){
+			throw new SimpleCacheException( 'Failed to read data: '.$e->getMessage(), 0, $e );
+		}
 	}
 
 	/**
@@ -258,53 +222,30 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function index(): array
 	{
-		$it		= NULL;
-		$list	= [];
-		if( RedisClient::SCAN_RETRY === $this->resource->getOption( RedisClient::OPT_SCAN ) ){
-			while( $keys = $this->resource->scan( $it ) )
-				foreach( $keys as $key )
-					$list[]	= $key;
-		}
-		else{
+		$prefix		= $this->getKeyPrefix();
+		$pattern	= addcslashes( $prefix, '*?[]\\' ).'*';
+		$length		= strlen( $prefix );
+		$list		= [];
+		$iterator	= NULL;
+		try{
 			do{
-				$keys = $this->resource->scan( $it );
-				if( FALSE !== $keys )
-					foreach( $keys as $key )
-						$list[]	= $key;
-			}
-			while( $it > 0 );
-		}
-
-		if( NULL !== $this->context ){
-			$length	= strlen( $this->context );
-			foreach( $list as $nr => $key ){
-				if( !str_starts_with( $key, $this->context ) ){
-					unset( $list[$nr] );
+				$keys	= $this->resource->scan( $iterator, $pattern, 1000 );
+				if( FALSE === $keys )
 					continue;
+				foreach( $keys as $key ){
+					$key	= substr( $key, $length );
+					if( 1 === preg_match( $this->regexKey, $key ) )						//  skip keys not written by this adapter
+						$list[]	= $key;
 				}
-				$list[$nr]	= substr( $key, $length );
 			}
+			while( 0 < (int) $iterator );
 		}
+		catch( RedisException $e ){
+			throw new SimpleCacheException( 'Failed to read data: '.$e->getMessage(), 0, $e );
+		}
+		$list	= array_values( array_unique( $list ) );
 		sort( $list );
-		/** @phpstan-ignore-next-line */
-		return array_values( $list );
-	}
-
-	/**
-	 *	Deprecated alias of delete.
-	 *	@access		public
-	 *	@param		string		$key		Data pair key
-	 *	@return		boolean
-	 *	@deprecated	use delete instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection PhpUnusedParameterInspection
-	 */
-	public function remove( string $key ): bool
-	{
-		throw DeprecationException::create()
-			->setMessage( 'Deprecated' )
-			->setSuggestion( 'Use delete instead' );
-//		return $this->delete( $key );
+		return $list;
 	}
 
 	/**
@@ -321,24 +262,26 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheException				if writing data failed
 	 *	@see		... Expiration Times
 	 */
-	public function set( string $key, mixed $value, DateInterval|int $ttl = NULL ): bool
+	public function set( string $key, mixed $value, DateInterval|int|null $ttl = NULL ): bool
 	{
 		$this->checkKey( $key );
-		$ttl	= $ttl ?? $this->expiration;
-		if( $ttl instanceof DateInterval )
-			$ttl	= (int) (new DateTime)->add( $ttl )->format( 'U' );
+		$ttl	= $this->getTtlInSeconds( $ttl );
+		if( NULL !== $ttl && $ttl <= 0 ){													//  already expired
+			$this->delete( $key );
+			return TRUE;
+		}
 
 		$serial	= $this->encodeValue( $value );
 		try{
-			if( 0 !== $ttl)
-				$result = $this->resource->setex( $this->context.$key, $ttl, $serial );
+			if( NULL !== $ttl )
+				$result = $this->resource->setex( $this->getKeyPrefix().$key, $ttl, $serial );
 			else
-				$result = $this->resource->set( $this->context.$key, $serial );
+				$result = $this->resource->set( $this->getKeyPrefix().$key, $serial );
 		}
 		catch( RedisException $e ){
 			throw new SimpleCacheException( 'Failed to write data: '.$e->getMessage(), 0, $e );
 		}
-		return $result;
+		return (bool) $result;
 	}
 
 	/**
@@ -364,9 +307,6 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 			throw new InvalidArgumentException( 'Invalid context' );
 		}
 
-//		$db = $this->convertDatabaseNameFromStringToInteger( $context ?? '' );
-//		$this->resource->select( $db );
-//		$this->context = $context;
 		return $this;
 	}
 
@@ -382,60 +322,27 @@ class Redis extends AbstractAdapter implements SimpleCacheInterface
 	 *	@throws		SimpleCacheInvalidArgumentException		if any of the $values are not a legal value
 	 *	@throws		SimpleCacheException					if writing data failed
 	 */
-	public function setMultiple( iterable $values, mixed $ttl = NULL ): bool
+	public function setMultiple( iterable $values, DateInterval|int|null $ttl = NULL ): bool
 	{
-//		parent::setMultiple( $values, $ttl );
-		foreach( $values as $key => $value )
-			$this->checkKey( $key );
-		/** @var string $key */
-/*		foreach( $values as $key => $value )
-			$this->set( $key, $value );
-		return TRUE;*/
-		$ttl	= $ttl ?? $this->expiration;
-		if( $ttl instanceof DateInterval )
-			$ttl	= (int) (new DateTime)->add( $ttl )->format( 'U' );
-
-		if( 0 !== $ttl){
+		$values	= $this->normalizeValues( $values );
+		$ttl	= $this->getTtlInSeconds( $ttl );
+		if( NULL !== $ttl ){
+			$result	= TRUE;
 			foreach( $values as $key => $value )
-				$this->set( $key, $value );
-			return TRUE;
+				$result	= $this->set( (string) $key, $value, $ttl ) && $result;
+			return $result;
 		}
+		if( 0 === count( $values ) )
+			return TRUE;
 		$list	= [];
 		foreach( $values as $key => $value )
-			$list[$this->context.$key]	= $this->encodeValue( $value );
+			$list[$this->getKeyPrefix().$key]	= $this->encodeValue( $value );
 		try{
-			return $this->resource->mset( $list );
+			return (bool) $this->resource->mset( $list );
 		}
 		catch( RedisException $e ){
 			throw new SimpleCacheException( 'Failed to write data: '.$e->getMessage(), 0, $e );
 		}
 	}
 
-	//  --  PROTECTED  --  //
-
-	/**
-	 *	This is work in progress.
-	 *	@return		integer
-	 *	@codeCoverageIgnore
-	 */
-	protected function convertDatabaseNameFromStringToInteger(string $database ): int
-	{
-		if( '' === $database )
-			return 0;
-		$length	= strlen( $database );
-		$hash	= md5( $database );
-
-		$list	= [];
-		foreach( str_split( $hash ) as $character )
-			$list[]	= hexdec( $character );
-		$vector1	= array_sum( $list );
-
-		$list	= [];
-		foreach( str_split( $database ) as $character )
-			$list[]	= intval( ord( $character ) );
-		$vector2	= array_sum( $list );
-
-		$product	= $length * $vector1 * $vector2;
-		return $product % pow(2, 16);
-	}
 }

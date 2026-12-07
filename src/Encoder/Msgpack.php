@@ -36,7 +36,7 @@ class Msgpack extends AbstractEncoder implements EncoderInterface
 	 */
 	public static function checkSupport( bool $strict = TRUE ): bool
 	{
-		if( class_exists( '\\Msgpack' ) )
+		if( function_exists( 'msgpack_pack' ) )
 			return TRUE;
 		if( !$strict )
 			return FALSE;

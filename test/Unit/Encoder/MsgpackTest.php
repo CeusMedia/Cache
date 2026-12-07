@@ -4,10 +4,21 @@ declare(strict_types=1);
 namespace CeusMedia\CacheTest\Unit\Encoder;
 
 use CeusMedia\Cache\Encoder\Msgpack as MsgpackEncoder;
+use CeusMedia\Cache\Encoder\SupportException;
 use CeusMedia\CacheTest\TestCase;
 
 class MsgpackTest extends TestCase
 {
+	public function test_checkSupport(): void
+	{
+		$isAvailable	= function_exists( 'msgpack_pack' );
+		self::assertSame( $isAvailable, MsgpackEncoder::checkSupport( FALSE ) );
+		if( !$isAvailable ){
+			$this->expectException( SupportException::class );
+			MsgpackEncoder::checkSupport();
+		}
+	}
+
 	public function test_decode(): void
 	{
 		$this->needsMsgpackExtension();

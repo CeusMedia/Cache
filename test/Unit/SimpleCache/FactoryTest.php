@@ -1,14 +1,14 @@
 <?php
 declare(strict_types=1);
 
-namespace CeusMedia\CacheTest\Unit;
+namespace CeusMedia\CacheTest\Unit\SimpleCache;
 
 use CeusMedia\Cache\Adapter\Memory as MemoryAdapter;
 use CeusMedia\Cache\Adapter\Noop as NoopAdapter;
-use CeusMedia\Cache\SimpleCacheFactory;
+use CeusMedia\Cache\SimpleCache\Factory as SimpleCacheFactory;
 use CeusMedia\CacheTest\TestCase;
 
-class SimpleCacheFactoryTest extends TestCase
+class FactoryTest extends TestCase
 {
 	/** @noinspection PhpUnhandledExceptionInspection */
 	public function test_construct(): void
@@ -51,6 +51,24 @@ class SimpleCacheFactoryTest extends TestCase
 	{
 		$this->expectException( \RuntimeException::class );
 		SimpleCacheFactory::createStorage( 'NotExistingAdapter' );
+	}
+
+	public function test_createStorage_withException_notAnAdapter(): void
+	{
+		$fileName	= sys_get_temp_dir().'/ceusmedia-cache-factory-'.getmypid().'.txt';
+		try{
+			SimpleCacheFactory::createStorage( '\\SplFileObject', $fileName );
+			self::fail( 'Exception expected' );
+		}
+		catch( \RuntimeException $e ){
+			self::assertStringContainsString( 'is not a cache adapter', $e->getMessage() );
+		}
+	}
+
+	public function test_createStorage_withNumericDataKeys(): void
+	{
+		$cache	= SimpleCacheFactory::createStorage( 'Memory', NULL, NULL, 0, ['a', 'b'] );
+		self::assertSame( ['0' => 'a', '1' => 'b'], $cache->getMultiple( ['0', '1'] ) );
 	}
 
 	/** @noinspection PhpUnhandledExceptionInspection */

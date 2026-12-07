@@ -4,20 +4,20 @@ declare(strict_types=1);
 /**
  *	....
  *	@category		Library
- *	@package		CeusMedia_Cache
+ *	@package		CeusMedia_Cache_SimpleCache
  *	@author			Christian Würker <christian.wuerker@ceusmedia.de>
  */
-namespace CeusMedia\Cache;
+namespace CeusMedia\Cache\SimpleCache;
 
 use Psr\SimpleCache\CacheException as CacheExceptionInterface;
-use Exception;
+use Exception as BaseException;
 
 /**
  *	....
  *	@category		Library
- *	@package		CeusMedia_Cache
+ *	@package		CeusMedia_Cache_SimpleCache
  *	@author			Christian Würker <christian.wuerker@ceusmedia.de>
  */
-class SimpleCacheException extends Exception implements CacheExceptionInterface
+class Exception extends BaseException implements CacheExceptionInterface
 {
 }

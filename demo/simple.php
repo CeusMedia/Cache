@@ -4,7 +4,7 @@ ini_set( 'display_errors', 'On' );
 error_reporting( E_ALL );
 
 use CeusMedia\Cache\Adapter\IniFile as IniFileAdapter;
-use CeusMedia\Cache\SimpleCacheFactory;
+use CeusMedia\Cache\SimpleCache\Factory as SimpleCacheFactory;
 
 //  ----------------------------------------------------------------------------
 

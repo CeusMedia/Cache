@@ -1,7 +1,7 @@
 <?php
 ( @include '../vendor/autoload.php' ) or die( 'Please use composer to install required packages.' . PHP_EOL );
 
-use CeusMedia\Cache\SimpleCacheFactory as CacheFactory;
+use CeusMedia\Cache\SimpleCache\Factory as CacheFactory;
 //use CeusMedia\Cache\AdapterInterface as CacheAdapterInterface;
 use Psr\SimpleCache\CacheInterface as SimpleCacheInterface;
 

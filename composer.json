@@ -39,7 +39,8 @@
     "psr-4": {
       "CeusMedia\\Cache\\": ["src/"],
       "CeusMedia\\CacheTest\\": ["test/"]
-    }
+    },
+    "files": ["src/aliases.php"]
   },
   "scripts": {
     "dev:all": [

@@ -4,20 +4,20 @@ declare(strict_types=1);
 /**
  *	....
  *	@category		Library
- *	@package		CeusMedia_Cache
+ *	@package		CeusMedia_Cache_CachePool
  *	@author			Christian Würker <christian.wuerker@ceusmedia.de>
  */
-namespace CeusMedia\Cache;
+namespace CeusMedia\Cache\CachePool;
 
 use Psr\Cache\CacheException as CacheExceptionInterface;
-use Exception;
+use Exception as BaseException;
 
 /**
  *	....
  *	@category		Library
- *	@package		CeusMedia_Cache
+ *	@package		CeusMedia_Cache_CachePool
  *	@author			Christian Würker <christian.wuerker@ceusmedia.de>
  */
-class CachePoolException extends Exception implements CacheExceptionInterface
+class Exception extends BaseException implements CacheExceptionInterface
 {
 }

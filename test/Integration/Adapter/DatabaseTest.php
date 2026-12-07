@@ -10,15 +10,13 @@ use PDO;
 
 class DatabaseTest extends AdapterTestCase
 {
-	protected string $path;
-	protected string $filePath;
+	protected PDO $pdo;
 
 	/** @noinspection PhpUnhandledExceptionInspection */
 	/** @noinspection PhpComposerExtensionStubsInspection */
 	public function test_construct(): void
 	{
-		$dbFile		= 'not_existing.sqlite';
-		$pdo		= new PDO( 'sqlite:'.$dbFile );
+		$pdo		= new PDO( 'sqlite::memory:' );
 		$resource	= [$pdo, 'test'];
 		$adapter	= new DatabaseAdapter( $resource, 'context:', 120 );
 
@@ -26,7 +24,6 @@ class DatabaseTest extends AdapterTestCase
 
 		self::assertEquals( 'context:', $adapter->getContext() );
 		self::assertEquals( 120, $adapter->getExpiration() );
-		unlink($dbFile);
 	}
 
 	public function test_construct_withException_noPdo(): void
@@ -40,7 +37,7 @@ class DatabaseTest extends AdapterTestCase
 	public function test_construct_withException_noTableName(): void
 	{
 		$this->expectException( InvalidArgumentException::class );
-		$pdo		= new PDO( 'sqlite:not_existing.sqlite' );
+		$pdo		= new PDO( 'sqlite::memory:' );
 		$adapter	= new DatabaseAdapter( [$pdo, NULL], 'context:', 120 );
 	}
 
@@ -118,9 +115,7 @@ class DatabaseTest extends AdapterTestCase
 	public function test_get_withException2(): void
 	{
 		$this->expectException( SimpleCacheException::class );
-		$filePath	= $this->pathTests.'data/test.sqlite';
-		$pdo	= new PDO( 'sqlite:'.$filePath );
-		$adapter	= new DatabaseAdapter( [$pdo, 'invalidTableName'], NULL, 120 );
+		$adapter	= new DatabaseAdapter( [$this->pdo, 'invalidTableName'], NULL, 120 );
 		$adapter->get( 'notExisting' );
 	}
 
@@ -164,9 +159,7 @@ class DatabaseTest extends AdapterTestCase
 	public function test_has_withException2(): void
 	{
 		$this->expectException( SimpleCacheException::class );
-		$filePath	= $this->pathTests.'data/test.sqlite';
-		$pdo	= new PDO( 'sqlite:'.$filePath );
-		$adapter	= new DatabaseAdapter( [$pdo, 'invalidTableName'], NULL, 120 );
+		$adapter	= new DatabaseAdapter( [$this->pdo, 'invalidTableName'], NULL, 120 );
 		$adapter->has( 'notExisting' );
 	}
 
@@ -178,9 +171,7 @@ class DatabaseTest extends AdapterTestCase
 	public function test_index_withException(): void
 	{
 		$this->expectException( SimpleCacheException::class );
-		$filePath	= $this->pathTests.'data/test.sqlite';
-		$pdo	= new PDO( 'sqlite:'.$filePath );
-		$adapter	= new DatabaseAdapter( [$pdo, 'invalidTableName'], NULL, 120 );
+		$adapter	= new DatabaseAdapter( [$this->pdo, 'invalidTableName'], NULL, 120 );
 		$adapter->index();
 	}
 
@@ -220,9 +211,7 @@ class DatabaseTest extends AdapterTestCase
 	public function test_set_withException2(): void
 	{
 		$this->expectException( SimpleCacheException::class );
-		$filePath	= $this->pathTests.'data/test.sqlite';
-		$pdo	= new PDO( 'sqlite:'.$filePath );
-		$adapter	= new DatabaseAdapter( [$pdo, 'invalidTableName'], NULL, 120 );
+		$adapter	= new DatabaseAdapter( [$this->pdo, 'invalidTableName'], NULL, 120 );
 		$adapter->set( 'notExisting', 'notWorking' );
 	}
 
@@ -262,8 +251,7 @@ class DatabaseTest extends AdapterTestCase
 	{
 		$this->adapter->set( 'key1', 'value1' );
 		$this->adapter->set( 'key2', 'value2' );
-		$pdo	= new PDO( 'sqlite:'.$this->pathTests.'data/test.sqlite' );
-		$pdo->exec( "UPDATE cache SET expiration=1 WHERE hash='key1'" );
+		$this->pdo->exec( "UPDATE cache SET expiration=1 WHERE hash='key1'" );
 
 		self::assertNull( $this->adapter->get( 'key1' ) );
 		self::assertFalse( $this->adapter->has( 'key1' ) );
@@ -271,25 +259,23 @@ class DatabaseTest extends AdapterTestCase
 
 		$this->adapter->set( 'key1', 'value1b' );
 		self::assertEquals( 'value1b', $this->adapter->get( 'key1' ) );
-		$count	= $this->queryColumn( $pdo, "SELECT COUNT(*) FROM cache WHERE hash='key1'" );
+		$count	= $this->queryColumn( $this->pdo, "SELECT COUNT(*) FROM cache WHERE hash='key1'" );
 		self::assertEquals( 1, (int) $count );
 	}
 
 	public function test_set_withoutExpiration(): void
 	{
-		$pdo		= new PDO( 'sqlite:'.$this->pathTests.'data/test.sqlite' );
-		$adapter	= new DatabaseAdapter( [$pdo, 'cache'] );
+		$adapter	= new DatabaseAdapter( [$this->pdo, 'cache'] );
 		self::assertTrue( $adapter->set( 'key1', 'value1' ) );
 		self::assertEquals( 'value1', $adapter->get( 'key1' ) );
-		$expiration	= $this->queryColumn( $pdo, "SELECT expiration FROM cache WHERE hash='key1'" );
+		$expiration	= $this->queryColumn( $this->pdo, "SELECT expiration FROM cache WHERE hash='key1'" );
 		self::assertEquals( 0, (int) $expiration );
 	}
 
 	public function test_set_withDateInterval(): void
 	{
 		self::assertTrue( $this->adapter->set( 'key1', 'value1', new \DateInterval( 'PT60S' ) ) );
-		$pdo		= new PDO( 'sqlite:'.$this->pathTests.'data/test.sqlite' );
-		$expiration	= (int) $this->queryColumn( $pdo, "SELECT expiration FROM cache WHERE hash='key1'" );
+		$expiration	= (int) $this->queryColumn( $this->pdo, "SELECT expiration FROM cache WHERE hash='key1'" );
 		self::assertEqualsWithDelta( time() + 60, $expiration, 2 );
 	}
 
@@ -305,16 +291,8 @@ class DatabaseTest extends AdapterTestCase
 	/** @noinspection PhpUnhandledExceptionInspection */
 	protected function setUp(): void
 	{
-		$filePath	= $this->pathTests.'data/test.sqlite';
-		$pdo	= new PDO( 'sqlite:'.$filePath );
-		$this->adapter	= new DatabaseAdapter( [$pdo, 'cache'], NULL, 120 );
-	}
-
-	protected function tearDown(): void
-	{
-		$this->adapter->clear();
-		$this->adapter->setContext();
-		$this->adapter->clear();
-		@unlink( 'not_existing.sqlite' );
+		$this->pdo	= new PDO( 'sqlite::memory:' );
+		$this->pdo->exec( 'CREATE TABLE cache(context text, hash text, value text, timestamp int, expiration int)' );
+		$this->adapter	= new DatabaseAdapter( [$this->pdo, 'cache'], NULL, 120 );
 	}
 }

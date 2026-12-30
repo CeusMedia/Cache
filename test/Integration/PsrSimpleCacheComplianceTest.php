@@ -165,7 +165,7 @@ class PsrSimpleCacheComplianceTest extends TestCase
 	{
 		$adapter	= $this->createAdapter( $name );
 		$nested		= $adapter instanceof Folder ? 'a/b' : 'a:b';
-		$contexts	= [NULL => 'root', 'a' => 'a', $nested => 'nested', 'c' => 'c'];
+		$contexts	= ['' => 'root', 'a' => 'a', $nested => 'nested', 'c' => 'c'];
 		foreach( $contexts as $context => $value ){
 			$adapter->setContext( '' !== $context ? $context : NULL );
 			$adapter->set( 'key', $value );

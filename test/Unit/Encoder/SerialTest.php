@@ -37,4 +37,28 @@ class SerialTest extends TestCase
 		$object	= (object) $array;
 		self::assertEquals( $object, unserialize( SerialEncoder::encode( $object ) ) );
 	}
+
+	public function test_decode_withAllowedClasses(): void
+	{
+		$serial	= SerialEncoder::encode( [new \ArrayObject( [1] ), new \stdClass()] );
+		try{
+			SerialEncoder::setAllowedClasses( [\stdClass::class] );
+			self::assertSame( [\stdClass::class], SerialEncoder::getAllowedClasses() );
+			/** @var array{0: object, 1: object} $decoded */
+			$decoded	= SerialEncoder::decode( $serial );
+			self::assertInstanceOf( \__PHP_Incomplete_Class::class, $decoded[0] );
+			self::assertInstanceOf( \stdClass::class, $decoded[1] );
+
+			SerialEncoder::setAllowedClasses( FALSE );
+			/** @var array{0: object, 1: object} $decoded */
+			$decoded	= SerialEncoder::decode( $serial );
+			self::assertInstanceOf( \__PHP_Incomplete_Class::class, $decoded[1] );
+		}
+		finally{
+			SerialEncoder::setAllowedClasses( TRUE );
+		}
+		/** @var array{0: object, 1: object} $decoded */
+		$decoded	= SerialEncoder::decode( $serial );
+		self::assertInstanceOf( \ArrayObject::class, $decoded[0] );
+	}
 }

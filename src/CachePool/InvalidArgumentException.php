@@ -4,19 +4,19 @@ declare(strict_types=1);
 /**
  *	....
  *	@category		Library
- *	@package		CeusMedia_Cache
+ *	@package		CeusMedia_Cache_CachePool
  *	@author			Christian Würker <christian.wuerker@ceusmedia.de>
  */
-namespace CeusMedia\Cache;
+namespace CeusMedia\Cache\CachePool;
 
 use Psr\Cache\InvalidArgumentException as InvalidArgumentExceptionInterface;
 
 /**
  *	....
  *	@category		Library
- *	@package		CeusMedia_Cache
+ *	@package		CeusMedia_Cache_CachePool
  *	@author			Christian Würker <christian.wuerker@ceusmedia.de>
  */
-class CachePoolInvalidArgumentException extends CachePoolException implements InvalidArgumentExceptionInterface
+class InvalidArgumentException extends Exception implements InvalidArgumentExceptionInterface
 {
 }

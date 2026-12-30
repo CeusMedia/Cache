@@ -25,6 +25,7 @@ $item		= $pool->getItem( 'datetime' );
 if( !$item->isHit() ){
 	$item->set( date( DATE_ATOM ) );
 	$pool->save( $item );
+	$item	= $pool->getItem( 'datetime' );					//  item of a miss returns NULL, even after set (PSR-6)
 } else {
 	print 'Value is in cache'.PHP_EOL;
 }

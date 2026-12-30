@@ -4,7 +4,7 @@ namespace CeusMedia\CacheTest\Integration\Adapter;
 
 use CeusMedia\Cache\Adapter\JsonFile as JsonFileAdapter;
 use CeusMedia\Cache\Encoder\JSON;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use CeusMedia\Common\FS\Folder;
 
 class JsonFileTest extends AdapterTestCase
@@ -228,6 +228,16 @@ class JsonFileTest extends AdapterTestCase
 		parent::testSetEncoder_withException();
 	}
 
+	public function test_set_withNullValue(): void
+	{
+		$this->adapter->set( 'key1', 'value1' );
+		$start	= microtime( TRUE );
+		self::assertTrue( $this->adapter->set( 'key1', NULL ) );
+		self::assertLessThan( 1, microtime( TRUE ) - $start );
+		self::assertTrue( $this->adapter->has( 'key1' ) );
+		self::assertNull( $this->adapter->get( 'key1', 'default' ) );
+	}
+
 	//  --  PROTECTED  --  //
 
 	/** @noinspection PhpUnhandledExceptionInspection */
@@ -245,5 +255,6 @@ class JsonFileTest extends AdapterTestCase
 	protected function tearDown(): void
 	{
 		@unlink( $this->filePath );
+		@unlink( $this->filePath.'.lock' );
 	}
 }

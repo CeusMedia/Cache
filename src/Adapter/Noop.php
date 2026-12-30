@@ -14,8 +14,7 @@ use CeusMedia\Cache\Encoder\JSON as JsonEncoder;
 use CeusMedia\Cache\Encoder\Noop as NoopEncoder;
 use CeusMedia\Cache\Encoder\Serial as SerialEncoder;
 use CeusMedia\Cache\SimpleCacheInterface;
-use CeusMedia\Cache\SimpleCacheInvalidArgumentException;
-use CeusMedia\Common\Exception\Deprecation as DeprecationException;
+use CeusMedia\Cache\SimpleCache\InvalidArgumentException as SimpleCacheInvalidArgumentException;
 use DateInterval;
 
 /**
@@ -36,9 +35,6 @@ class Noop extends AbstractAdapter implements SimpleCacheInterface
 	/**	@var	string|NULL				$encoder */
 	protected ?string $encoder			= NoopEncoder::class;
 
-	/** @var		string				$regexKey			Regular expression a key must match (in this adapter everything is fine) */
-	protected string $regexKey			= '@^.*$@';
-
 	/**
 	 *	Constructor.
 	 *	@access		public
@@ -47,7 +43,7 @@ class Noop extends AbstractAdapter implements SimpleCacheInterface
 	 *	@param		integer|NULL	$expiration		Data lifetime in seconds or expiration timestamp
 	 *	@return		void
 	 */
-	public function __construct( $resource = NULL, ?string $context = NULL, ?int $expiration = NULL )
+	public function __construct( mixed $resource = NULL, ?string $context = NULL, ?int $expiration = NULL )		// @phpstan-ignore constructor.unusedParameter (same signature for all adapters, used by factory)
 	{
 		if( $context !== NULL )
 			$this->setContext( $context );
@@ -73,10 +69,10 @@ class Noop extends AbstractAdapter implements SimpleCacheInterface
 	 *
 	 *	@access		public
 	 *	@param		string		$key		The unique cache key of the item to delete.
-	 *	@return		boolean		True if the item was successfully removed. False if there was an error.
+	 *	@return		boolean		True if the item was successfully removed (or was not existing). False if there was an error.
 	 *	@throws		SimpleCacheInvalidArgumentException		if the $key string is not a legal value.
 	 */
-	public function delete( mixed $key ): bool
+	public function delete( string $key ): bool
 	{
 		$this->checkKey( $key );
 		return TRUE;
@@ -92,8 +88,7 @@ class Noop extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function deleteMultiple( iterable $keys ): bool
 	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
+		$this->normalizeKeys( $keys );
 		return TRUE;
 	}
 
@@ -136,9 +131,7 @@ class Noop extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function getMultiple( iterable $keys, mixed $default = NULL ): array
 	{
-		foreach( $keys as $key )
-			$this->checkKey( $key );
-		return [];
+		return array_fill_keys( $this->normalizeKeys( $keys ), $default );
 	}
 
 	/**
@@ -173,23 +166,6 @@ class Noop extends AbstractAdapter implements SimpleCacheInterface
 
 	/**
 	 *	Does nothing since there is no stored data.
-	 *	@access		public
-	 *	@param		string		$key		Data pair key
-	 *	@return		boolean
-	 *	@deprecated	use delete instead
-	 *	@codeCoverageIgnore
-	 *	@noinspection PhpUnusedParameterInspection
-	 */
-	public function remove( string $key ): bool
-	{
-		throw DeprecationException::create()
-			->setMessage( 'Deprecated' )
-			->setSuggestion( 'Use delete instead' );
-//		return TRUE;
-	}
-
-	/**
-	 *	Does nothing since there is no stored data.
 	 *	Originally: Persists data in the cache, uniquely referenced by a key with an optional expiration TTL time.
 	 *
 	 *	@access		public
@@ -220,8 +196,7 @@ class Noop extends AbstractAdapter implements SimpleCacheInterface
 	 */
 	public function setMultiple( iterable $values, DateInterval|int|null $ttl = NULL ): bool
 	{
-		foreach( $values as $key => $value )
-			$this->checkKey( $key );
+		$this->normalizeValues( $values );
 		return TRUE;
 	}
 }

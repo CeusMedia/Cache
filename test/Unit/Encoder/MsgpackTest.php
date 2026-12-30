@@ -3,11 +3,31 @@ declare(strict_types=1);
 
 namespace CeusMedia\CacheTest\Unit\Encoder;
 
+use CeusMedia\Cache\Adapter\Folder as FolderAdapter;
 use CeusMedia\Cache\Encoder\Msgpack as MsgpackEncoder;
+use CeusMedia\Cache\Encoder\SupportException;
 use CeusMedia\CacheTest\TestCase;
 
 class MsgpackTest extends TestCase
 {
+	public function test_checkSupport(): void
+	{
+		$isAvailable	= function_exists( 'msgpack_pack' );
+		self::assertSame( $isAvailable, MsgpackEncoder::checkSupport( FALSE ) );
+		if( !$isAvailable ){
+			$this->expectException( SupportException::class );
+			MsgpackEncoder::checkSupport();
+		}
+	}
+
+	public function test_setEncoder_withoutSupport(): void
+	{
+		if( function_exists( 'msgpack_pack' ) )
+			self::markTestSkipped( 'Msgpack extension is installed' );
+		$this->expectException( SupportException::class );
+		( new FolderAdapter( sys_get_temp_dir() ) )->setEncoder( MsgpackEncoder::class );
+	}
+
 	public function test_decode(): void
 	{
 		$this->needsMsgpackExtension();
